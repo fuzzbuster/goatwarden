@@ -15,9 +15,11 @@ import (
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
+	"github.com/goatwarden/goatwarden/internal/ent"
 	"github.com/goatwarden/goatwarden/internal/notifier"
 	"github.com/goatwarden/goatwarden/internal/provider"
 	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/webui"
 	"github.com/spf13/cobra"
 )
 
@@ -56,34 +58,7 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 	defer func() { _ = db.Close() }()
 
 	clk := clock.RealClock{}
-	secretProvider, err := BuildSecretProvider(cfg.Provider, clk)
-	if err != nil {
-		return err
-	}
-
-	policyEngine, err := cfg.Policy.BuildEngine()
-	if err != nil {
-		return err
-	}
-
-	pendingNotifier, err := BuildPendingNotifier(cfg.Notifiers, cfg.Server.ExternalURL, clk, logger)
-	if err != nil {
-		return err
-	}
-
-	b, err := broker.New(broker.Options{
-		DB:                db,
-		Provider:          secretProvider,
-		Policy:            policyEngine,
-		Namespaces:        cfg.Provider.ConfiguredNamespaces(),
-		Clock:             clk,
-		Logger:            logger,
-		Notifier:          pendingNotifier,
-		Approvers:         cfg.Approvers,
-		RequestDefaultTTL: cfg.Server.RequestDefaultTTL,
-		RequestMaxTTL:     cfg.Server.RequestMaxTTL,
-		GrantTTL:          cfg.Server.GrantTTL,
-	})
+	b, err := BuildBroker(cfg, db, clk, logger)
 	if err != nil {
 		return err
 	}
@@ -114,6 +89,53 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 		defer cancel()
 		return httpServer.Shutdown(shutdownCtx)
 	}
+}
+
+// BuildBroker constructs a Goatwarden Broker from YAML config and mounts the embedded HTMX Web UI.
+func BuildBroker(cfg *config.Config, db *ent.Client, clk clock.Clock, logger *slog.Logger) (*broker.Broker, error) {
+	secretProvider, err := BuildSecretProvider(cfg.Provider, clk)
+	if err != nil {
+		return nil, err
+	}
+
+	policyEngine, err := cfg.Policy.BuildEngine()
+	if err != nil {
+		return nil, err
+	}
+
+	pendingNotifier, err := BuildPendingNotifier(cfg.Notifiers, cfg.Server.ExternalURL, clk, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	b, err := broker.New(broker.Options{
+		DB:                db,
+		Provider:          secretProvider,
+		Policy:            policyEngine,
+		Namespaces:        cfg.Provider.ConfiguredNamespaces(),
+		Clock:             clk,
+		Logger:            logger,
+		Notifier:          pendingNotifier,
+		Approvers:         cfg.Approvers,
+		RequestDefaultTTL: cfg.Server.RequestDefaultTTL,
+		RequestMaxTTL:     cfg.Server.RequestMaxTTL,
+		GrantTTL:          cfg.Server.GrantTTL,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	cookieSecure := cfg.Web.IsCookieSecure()
+	if err := webui.Register(b, webui.Options{
+		SessionSecret: cfg.Web.SessionSecret,
+		CookieSecure:  &cookieSecure,
+		SessionTTL:    cfg.Web.SessionTTL,
+		Logger:        logger,
+	}); err != nil {
+		return nil, err
+	}
+
+	return b, nil
 }
 
 // BuildSecretProvider constructs the configured SecretProvider implementation from YAML config.

@@ -1,0 +1,63 @@
+{{define "content"}}
+<div class="page-header">
+  <div>
+    <p class="muted" style="margin:0 0 0.25rem;"><a href="/approvals">&larr; Back to Access Requests</a></p>
+    <h1>Access Request Review</h1>
+  </div>
+  <span class="mono muted">{{.Request.ID}}</span>
+</div>
+
+<section class="card">
+  <dl class="dl-grid" style="margin-top:0;">
+    <div class="dl-item">
+      <dt>Agent</dt>
+      <dd>
+        <strong>{{if .Request.AgentName}}{{.Request.AgentName}}{{else}}{{.Request.AgentID}}{{end}}</strong>
+        <div class="muted mono">{{.Request.AgentID}}</div>
+        {{- if .Request.AgentTags}}
+        <ul class="pill-list">
+          {{- range .Request.AgentTags}}
+          <li class="pill">{{.}}</li>
+          {{- end}}
+        </ul>
+        {{- end}}
+      </dd>
+    </div>
+    <div class="dl-item">
+      <dt>Execution Mode</dt>
+      <dd><span class="badge badge-neutral">{{.Request.Mode}}</span></dd>
+    </div>
+    <div class="dl-item">
+      <dt>Client IP</dt>
+      <dd class="mono">{{.Request.ClientIP}}</dd>
+    </div>
+    <div class="dl-item">
+      <dt>Created At</dt>
+      <dd>{{.Request.CreatedAt.UTC.Format "2006-01-02 15:04:05 UTC"}}</dd>
+    </div>
+  </dl>
+
+  <div class="form-group">
+    <label>Requested Secret References</label>
+    <ul class="pill-list">
+      {{- range .Request.SecretRefs}}
+      <li class="pill">{{.}}</li>
+      {{- end}}
+    </ul>
+  </div>
+
+  <div class="form-group">
+    <label>{{if eq .Request.Mode "cli"}}Exact Command{{else}}Declared Action{{end}}</label>
+    <pre class="code-block"><code>{{.Request.CommandDisplay}}</code></pre>
+  </div>
+
+  {{- if .Request.ReasonText}}
+  <div class="form-group" style="margin-bottom:0;">
+    <label>Reason</label>
+    <p style="margin:0.25rem 0 0;">{{.Request.ReasonText}}</p>
+  </div>
+  {{- end}}
+</section>
+
+{{template "approval_decision_partial" .}}
+{{end}}

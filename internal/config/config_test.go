@@ -376,6 +376,48 @@ provider:
 	}
 }
 
+func TestParseYAMLConfigWebDefaultsAndOverrides(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+server:
+  listen_addr: ":8080"
+`))
+	if err != nil {
+		t.Fatalf("parse default config: %v", err)
+	}
+	if !cfg.Web.IsCookieSecure() {
+		t.Fatalf("expected web.cookie_secure to default to true")
+	}
+	if cfg.Web.SessionTTL != 12*time.Hour {
+		t.Fatalf("expected default web.session_ttl 12h, got %s", cfg.Web.SessionTTL)
+	}
+
+	override, err := config.Parse([]byte(`
+web:
+  session_secret: "my-super-secret-signing-key"
+  cookie_secure: false
+  session_ttl: 2h
+`))
+	if err != nil {
+		t.Fatalf("parse web override config: %v", err)
+	}
+	if override.Web.SessionSecret != "my-super-secret-signing-key" {
+		t.Fatalf("unexpected web.session_secret: %q", override.Web.SessionSecret)
+	}
+	if override.Web.IsCookieSecure() {
+		t.Fatalf("expected web.cookie_secure=false to be respected")
+	}
+	if override.Web.SessionTTL != 2*time.Hour {
+		t.Fatalf("expected web.session_ttl 2h, got %s", override.Web.SessionTTL)
+	}
+
+	if _, err := config.Parse([]byte(`
+web:
+  session_ttl: -5m
+`)); err == nil {
+		t.Fatalf("expected error for negative web.session_ttl")
+	}
+}
+
 func TestParseYAMLConfigNotifiersAndExternalURL(t *testing.T) {
 	cfg, err := config.Parse([]byte(`
 server:

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"github.com/goatwarden/goatwarden/internal/cli"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
+	"github.com/goatwarden/goatwarden/internal/store"
 )
 
 func TestBuildSecretProviderSelectsInfisicalFromYAMLConfig(t *testing.T) {
@@ -115,6 +117,65 @@ provider:
 
 	if _, err := cli.BuildSecretProvider(config.ProviderConfig{Type: "bitwarden"}, clock.RealClock{}); err == nil {
 		t.Fatalf("expected error for unsupported provider type")
+	}
+}
+
+func TestBuildBrokerRegistersEmbeddedWebUI(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+approvers:
+  - id: "alice"
+    token: "approver-server-wire-token"
+web:
+  session_secret: "server-wire-session-secret"
+  cookie_secure: false
+provider:
+  type: "memory"
+  static:
+    dev:
+      REDIS_URL: "redis://localhost:6379"
+`))
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+
+	db, err := store.OpenSQLite(context.Background(), filepath.Join(t.TempDir(), "server-wire.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	b, err := cli.BuildBroker(cfg, db, clock.RealClock{}, logger)
+	if err != nil {
+		t.Fatalf("BuildBroker: %v", err)
+	}
+
+	srv := httptest.NewServer(b.Handler())
+	t.Cleanup(srv.Close)
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/healthz", http.StatusOK},
+		{"/static/htmx.min.js", http.StatusOK},
+		{"/login", http.StatusOK},
+		{"/approvals", http.StatusSeeOther},
+	} {
+		resp, err := noRedirect.Get(srv.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.status {
+			t.Fatalf("GET %s status=%d, want %d", tc.path, resp.StatusCode, tc.status)
+		}
 	}
 }
 
