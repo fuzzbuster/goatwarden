@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -139,5 +141,76 @@ func TestDispatcherFansOutConcurrentlyIsolatesFailuresAndLogsViaSlog(t *testing.
 		if !strings.Contains(logs, want) {
 			t.Fatalf("expected slog output to contain %q, got:\n%s", want, logs)
 		}
+	}
+}
+
+func TestDispatcherRespectsPerNotifierTimeoutLongerThanDefault(t *testing.T) {
+	delivered := make(chan struct{}, 1)
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(160 * time.Millisecond):
+			delivered <- struct{}{}
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+			return
+		}
+	}))
+	defer slowSrv.Close()
+
+	// Webhook has a 500ms timeout, which is longer than the Dispatcher default of 60ms.
+	wh, err := notifier.NewWebhookNotifier(notifier.WebhookOptions{
+		Name:    "slow-webhook-allowed",
+		URL:     slowSrv.URL,
+		Timeout: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier: %v", err)
+	}
+
+	d := notifier.NewDispatcher(notifier.DispatcherOptions{
+		ExternalURL: "https://gw.example.com",
+		Notifiers:   []notifier.Notifier{wh},
+		Timeout:     60 * time.Millisecond,
+		Logger:      slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)),
+	})
+
+	created := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	event := broker.PendingRequestEvent{
+		RequestID:  "req-per-timeout-1",
+		AgentID:    "agent-1",
+		AgentName:  "ci-agent",
+		SecretRefs: []string{"prod/API_KEY"},
+		Mode:       "cli",
+		Command:    []string{"curl", "https://api.example.com"},
+		ExpiresAt:  created.Add(5 * time.Minute),
+		CreatedAt:  created,
+	}
+
+	if err := d.NotifyPending(context.Background(), event); err != nil {
+		t.Fatalf("expected per-notifier 500ms timeout to allow 160ms webhook response (dispatcher default=60ms), got error: %v", err)
+	}
+
+	select {
+	case <-delivered:
+	default:
+		t.Fatalf("expected webhook server to receive delivery")
+	}
+
+	// Verify DispatchTimeout reflects a notifier timeout exceeding the old hardcoded 10s ceiling.
+	longWH, err := notifier.NewWebhookNotifier(notifier.WebhookOptions{
+		Name:    "long-webhook",
+		URL:     slowSrv.URL,
+		Timeout: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookNotifier long: %v", err)
+	}
+	longDisp := notifier.NewDispatcher(notifier.DispatcherOptions{
+		ExternalURL: "https://gw.example.com",
+		Notifiers:   []notifier.Notifier{longWH},
+		Timeout:     5 * time.Second,
+	})
+	if got := longDisp.DispatchTimeout(); got < 15*time.Second {
+		t.Fatalf("DispatchTimeout() = %s, want >= 15s", got)
 	}
 }

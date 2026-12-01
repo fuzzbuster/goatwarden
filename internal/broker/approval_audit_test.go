@@ -867,7 +867,7 @@ func TestRequestCompletionCallbackAndZeroOutputPersistence(t *testing.T) {
 		t.Fatalf("expected 400 when duration_ms negative, got %d", resp.StatusCode)
 	}
 
-	// Owning Agent submits completion report (even if caller tries sending stdout/stderr, they must never be persisted).
+	// Owning Agent submits completion report (even if the Agent tries sending stdout/stderr, they must never be persisted).
 	h.clock.Advance(3 * time.Second)
 	resp, body := h.doJSON(http.MethodPost, "/v1/requests/"+req.ID+"/complete", keyA, map[string]any{
 		"exit_code":   2,

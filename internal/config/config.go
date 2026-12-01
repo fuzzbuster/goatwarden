@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/goatwarden/goatwarden/internal/policy"
+	"github.com/goatwarden/goatwarden/internal/provider"
 	"gopkg.in/yaml.v3"
 )
 
@@ -351,13 +352,8 @@ func (c *Config) validateProvider() error {
 	case "", "memory":
 		return nil
 	case "infisical":
-		baseURL := strings.TrimSpace(c.Provider.Infisical.BaseURL)
-		if baseURL == "" {
-			return fmt.Errorf("provider.infisical.base_url must not be empty")
-		}
-		parsedURL, err := url.Parse(baseURL)
-		if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
-			return fmt.Errorf("provider.infisical.base_url must be a valid http or https URL")
+		if err := validateHTTPURL(c.Provider.Infisical.BaseURL, "provider.infisical.base_url"); err != nil {
+			return err
 		}
 		if strings.TrimSpace(c.Provider.Infisical.ClientID) == "" {
 			return fmt.Errorf("provider.infisical.client_id must not be empty")
@@ -369,8 +365,8 @@ func (c *Config) validateProvider() error {
 			return fmt.Errorf("provider.namespaces must define at least one namespace for infisical provider")
 		}
 		for name, ns := range c.Provider.Namespaces {
-			if err := validateNamespaceName(name); err != nil {
-				return err
+			if err := provider.ValidateNamespaceName(name); err != nil {
+				return fmt.Errorf("provider.namespaces[%q]: %w", name, err)
 			}
 			if strings.TrimSpace(ns.WorkspaceID) == "" {
 				return fmt.Errorf("provider.namespaces[%q].workspace_id must not be empty", name)
@@ -386,19 +382,4 @@ func (c *Config) validateProvider() error {
 	default:
 		return fmt.Errorf("unsupported provider.type %q", c.Provider.Type)
 	}
-}
-
-func validateNamespaceName(name string) error {
-	if name == "" {
-		return fmt.Errorf("provider.namespaces contains an empty namespace name")
-	}
-	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
-		return fmt.Errorf("provider.namespaces[%q]: must not have leading or trailing slash", name)
-	}
-	for _, seg := range strings.Split(name, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return fmt.Errorf("provider.namespaces[%q]: malformed namespace segment", name)
-		}
-	}
-	return nil
 }

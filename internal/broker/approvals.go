@@ -214,123 +214,34 @@ func (b *Broker) GetApproval(ctx context.Context, requestID string) (*AccessRequ
 // issues a single-use one_shot Grant, records a request.approved Audit Event, and wakes
 // any long-polling Agents waiting on the request.
 func (b *Broker) ApproveRequest(ctx context.Context, requestID, approverID, note, clientIP string) (*AccessRequestView, error) {
-	requestID = strings.TrimSpace(requestID)
-	if requestID == "" {
-		return nil, fmt.Errorf("%w: request id is required", ErrInvalidInput)
-	}
-
-	now := b.clock.Now().UTC()
-	trimmedNote := strings.TrimSpace(note)
-
-	// Lazily expire if due so late approvals record request.expired once and return ErrConflict.
-	expired, err := b.expireRequestIfDue(ctx, requestID, now)
-	if err != nil {
-		return nil, err
-	}
-	if expired {
-		return nil, fmt.Errorf("%w: access request has expired", ErrConflict)
-	}
-
-	tx, err := b.db.Tx(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin approve transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	upd := tx.AccessRequest.Update().
-		Where(
-			accessrequest.IDEQ(requestID),
-			accessrequest.StatusEQ(accessrequest.StatusPending),
-			accessrequest.ExpiresAtGT(now),
-		).
-		SetStatus(accessrequest.StatusApproved).
-		SetApproverID(approverID).
-		SetDecidedAt(now)
-	if trimmedNote != "" {
-		upd.SetDecisionNote(trimmedNote)
-	}
-
-	affected, err := upd.Save(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("cas approve access request %s: %w", requestID, err)
-	}
-	if affected == 0 {
-		_ = tx.Rollback()
-		return nil, b.classifyDecisionConflict(ctx, requestID, now)
-	}
-
-	ar, err := tx.AccessRequest.Query().
-		Where(accessrequest.IDEQ(requestID)).
-		WithAgent().
-		Only(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("load approved access request %s: %w", requestID, err)
-	}
-
-	createdGrant, err := tx.Grant.Create().
-		SetID(uuid.NewString()).
-		SetRequestID(ar.ID).
-		SetAgentID(ar.AgentID).
-		SetMode(grant.ModeOneShot).
-		SetScopeSecretRefs(ar.SecretRefs).
-		SetMaxUses(1).
-		SetRemainingUses(1).
-		SetExpiresAt(now.Add(b.grantTTL)).
-		SetCreatedAt(now).
-		Save(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("create one_shot grant: %w", err)
-	}
-
-	cmdOrAction := formatCommandOrAction(string(ar.Mode), ar.Command, derefString(ar.Action))
-	decisionStr := string(accessrequest.StatusApproved)
-	meta := map[string]any{
-		"agent_id": ar.AgentID,
-	}
-	if ar.Edges.Agent != nil {
-		meta["agent_name"] = ar.Edges.Agent.Name
-	}
-	if trimmedNote != "" {
-		meta["decision_note"] = trimmedNote
-	}
-
-	if err := createAuditEvent(ctx, tx.AuditEvent, auditRecord{
-		EventType:       AuditEventRequestApproved,
-		ActorType:       auditevent.ActorTypeApprover,
-		ActorID:         approverID,
-		RequestID:       &ar.ID,
-		GrantID:         &createdGrant.ID,
-		SecretRefs:      ar.SecretRefs,
-		CommandOrAction: &cmdOrAction,
-		Reason:          ar.Reason,
-		Decision:        &decisionStr,
-		ClientIP:        &clientIP,
-		Metadata:        meta,
-		CreatedAt:       now,
-	}); err != nil {
-		return nil, fmt.Errorf("record request.approved audit event: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit approval for %s: %w", requestID, err)
-	}
-
-	b.waiters.Broadcast(ar.ID)
-	view := toAccessRequestView(ar, ar.Edges.Agent, createdGrant)
-	return &view, nil
+	return b.decideRequest(ctx, requestID, approverID, note, clientIP, true)
 }
 
 // DenyRequest atomically transitions a pending, non-expired Access Request to denied,
 // records a request.denied Audit Event, and wakes any long-polling Agents waiting on it.
 func (b *Broker) DenyRequest(ctx context.Context, requestID, approverID, note, clientIP string) (*AccessRequestView, error) {
+	return b.decideRequest(ctx, requestID, approverID, note, clientIP, false)
+}
+
+func (b *Broker) decideRequest(ctx context.Context, requestID, approverID, note, clientIP string, approve bool) (*AccessRequestView, error) {
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" {
 		return nil, fmt.Errorf("%w: request id is required", ErrInvalidInput)
 	}
 
+	targetStatus := accessrequest.StatusDenied
+	auditEventType := AuditEventRequestDenied
+	actionName := "deny"
+	if approve {
+		targetStatus = accessrequest.StatusApproved
+		auditEventType = AuditEventRequestApproved
+		actionName = "approve"
+	}
+
 	now := b.clock.Now().UTC()
 	trimmedNote := strings.TrimSpace(note)
 
+	// Lazily expire if due so late decisions record request.expired once and return ErrConflict.
 	expired, err := b.expireRequestIfDue(ctx, requestID, now)
 	if err != nil {
 		return nil, err
@@ -341,7 +252,7 @@ func (b *Broker) DenyRequest(ctx context.Context, requestID, approverID, note, c
 
 	tx, err := b.db.Tx(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("begin deny transaction: %w", err)
+		return nil, fmt.Errorf("begin %s transaction: %w", actionName, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -351,7 +262,7 @@ func (b *Broker) DenyRequest(ctx context.Context, requestID, approverID, note, c
 			accessrequest.StatusEQ(accessrequest.StatusPending),
 			accessrequest.ExpiresAtGT(now),
 		).
-		SetStatus(accessrequest.StatusDenied).
+		SetStatus(targetStatus).
 		SetApproverID(approverID).
 		SetDecidedAt(now)
 	if trimmedNote != "" {
@@ -360,7 +271,7 @@ func (b *Broker) DenyRequest(ctx context.Context, requestID, approverID, note, c
 
 	affected, err := upd.Save(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("cas deny access request %s: %w", requestID, err)
+		return nil, fmt.Errorf("cas %s access request %s: %w", actionName, requestID, err)
 	}
 	if affected == 0 {
 		_ = tx.Rollback()
@@ -372,11 +283,33 @@ func (b *Broker) DenyRequest(ctx context.Context, requestID, approverID, note, c
 		WithAgent().
 		Only(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("load denied access request %s: %w", requestID, err)
+		return nil, fmt.Errorf("load %s access request %s: %w", targetStatus, requestID, err)
+	}
+
+	var (
+		createdGrant *ent.Grant
+		grantID      *string
+	)
+	if approve {
+		createdGrant, err = tx.Grant.Create().
+			SetID(uuid.NewString()).
+			SetRequestID(ar.ID).
+			SetAgentID(ar.AgentID).
+			SetMode(grant.ModeOneShot).
+			SetScopeSecretRefs(ar.SecretRefs).
+			SetMaxUses(1).
+			SetRemainingUses(1).
+			SetExpiresAt(now.Add(b.grantTTL)).
+			SetCreatedAt(now).
+			Save(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("create one_shot grant: %w", err)
+		}
+		grantID = &createdGrant.ID
 	}
 
 	cmdOrAction := formatCommandOrAction(string(ar.Mode), ar.Command, derefString(ar.Action))
-	decisionStr := string(accessrequest.StatusDenied)
+	decisionStr := string(targetStatus)
 	meta := map[string]any{
 		"agent_id": ar.AgentID,
 	}
@@ -388,10 +321,11 @@ func (b *Broker) DenyRequest(ctx context.Context, requestID, approverID, note, c
 	}
 
 	if err := createAuditEvent(ctx, tx.AuditEvent, auditRecord{
-		EventType:       AuditEventRequestDenied,
+		EventType:       auditEventType,
 		ActorType:       auditevent.ActorTypeApprover,
 		ActorID:         approverID,
 		RequestID:       &ar.ID,
+		GrantID:         grantID,
 		SecretRefs:      ar.SecretRefs,
 		CommandOrAction: &cmdOrAction,
 		Reason:          ar.Reason,
@@ -400,15 +334,15 @@ func (b *Broker) DenyRequest(ctx context.Context, requestID, approverID, note, c
 		Metadata:        meta,
 		CreatedAt:       now,
 	}); err != nil {
-		return nil, fmt.Errorf("record request.denied audit event: %w", err)
+		return nil, fmt.Errorf("record %s audit event: %w", auditEventType, err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("commit denial for %s: %w", requestID, err)
+		return nil, fmt.Errorf("commit %s for %s: %w", actionName, requestID, err)
 	}
 
 	b.waiters.Broadcast(ar.ID)
-	view := toAccessRequestView(ar, ar.Edges.Agent, nil)
+	view := toAccessRequestView(ar, ar.Edges.Agent, createdGrant)
 	return &view, nil
 }
 
@@ -457,23 +391,14 @@ func (b *Broker) handleGetApproval(c echo.Context) error {
 }
 
 func (b *Broker) handleApproveRequest(c echo.Context) error {
-	body, err := decodeOptionalDecisionBody(c.Request())
-	if err != nil {
-		return writeError(c, http.StatusBadRequest, "invalid_request", "invalid json payload")
-	}
-
-	reqID := c.Param("id")
-	approverID := approverIDFromContext(c)
-	clientIP := c.RealIP()
-
-	view, err := b.ApproveRequest(c.Request().Context(), reqID, approverID, body.Note, clientIP)
-	if err != nil {
-		return b.writeDecisionError(c, reqID, "approve", err)
-	}
-	return c.JSON(http.StatusOK, view)
+	return b.handleDecision(c, true)
 }
 
 func (b *Broker) handleDenyRequest(c echo.Context) error {
+	return b.handleDecision(c, false)
+}
+
+func (b *Broker) handleDecision(c echo.Context, approve bool) error {
 	body, err := decodeOptionalDecisionBody(c.Request())
 	if err != nil {
 		return writeError(c, http.StatusBadRequest, "invalid_request", "invalid json payload")
@@ -483,9 +408,14 @@ func (b *Broker) handleDenyRequest(c echo.Context) error {
 	approverID := approverIDFromContext(c)
 	clientIP := c.RealIP()
 
-	view, err := b.DenyRequest(c.Request().Context(), reqID, approverID, body.Note, clientIP)
+	action := "deny"
+	if approve {
+		action = "approve"
+	}
+
+	view, err := b.decideRequest(c.Request().Context(), reqID, approverID, body.Note, clientIP, approve)
 	if err != nil {
-		return b.writeDecisionError(c, reqID, "deny", err)
+		return b.writeDecisionError(c, reqID, action, err)
 	}
 	return c.JSON(http.StatusOK, view)
 }

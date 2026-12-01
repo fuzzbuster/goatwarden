@@ -489,16 +489,28 @@ func parseWaitParam(raw string, maxWait time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
+const defaultAsyncNotifyTimeout = 30 * time.Second
+
+type dispatchTimeoutProvider interface {
+	DispatchTimeout() time.Duration
+}
+
 func (b *Broker) dispatchPendingNotification(event PendingRequestEvent) {
 	notifier := b.notifier
 	logger := b.logger
+	timeout := defaultAsyncNotifyTimeout
+	if tp, ok := notifier.(dispatchTimeoutProvider); ok {
+		if d := tp.DispatchTimeout(); d > 0 {
+			timeout = d
+		}
+	}
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
 				logger.Error("pending notifier panicked", "request_id", event.RequestID, "panic", r)
 			}
 		}()
-		notifyCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		notifyCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		if err := notifier.NotifyPending(notifyCtx, event); err != nil {
 			logger.Error("pending notification failed", "request_id", event.RequestID, "error", err)

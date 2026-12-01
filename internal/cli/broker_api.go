@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	envBrokerURL  = "GOATWARDEN_URL"
-	envAgentToken = "GOATWARDEN_TOKEN"
+	envBrokerURL     = "GOATWARDEN_URL"
+	envAgentToken    = "GOATWARDEN_TOKEN"
+	envApproverToken = "GOATWARDEN_APPROVER_TOKEN"
 
 	defaultHTTPTimeout = 35 * time.Second
 	defaultPollWait    = 20 * time.Second
@@ -106,6 +107,25 @@ type redeemResponsePayload struct {
 type completeRequestPayload struct {
 	ExitCode   int   `json:"exit_code"`
 	DurationMS int64 `json:"duration_ms"`
+}
+
+type createAgentPayload struct {
+	Name string   `json:"name"`
+	Tags []string `json:"tags"`
+}
+
+type adminAgentResponse struct {
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	Tags      []string   `json:"tags"`
+	KeyPrefix string     `json:"key_prefix"`
+	APIKey    string     `json:"api_key,omitempty"`
+	RevokedAt *time.Time `json:"revoked_at"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+type listAgentsPayload struct {
+	Agents []adminAgentResponse `json:"agents"`
 }
 
 type brokerAPI struct {
@@ -231,6 +251,68 @@ func (a *brokerAPI) CompleteAccessRequest(ctx context.Context, requestID string,
 		return errors.New(errResp.format(resp.StatusCode()))
 	}
 	return nil
+}
+
+func (a *brokerAPI) CreateAgent(ctx context.Context, name string, tags []string) (*adminAgentResponse, error) {
+	if tags == nil {
+		tags = []string{}
+	}
+	var okResp adminAgentResponse
+	var errResp brokerAPIError
+
+	resp, err := a.http.R().
+		SetContext(ctx).
+		SetBody(createAgentPayload{Name: name, Tags: tags}).
+		SetResult(&okResp).
+		SetError(&errResp).
+		Post("/v1/admin/agents")
+	if err != nil {
+		return nil, fmt.Errorf("create agent on broker: %w", err)
+	}
+	if resp.StatusCode() != http.StatusCreated {
+		return nil, errors.New(errResp.format(resp.StatusCode()))
+	}
+	return &okResp, nil
+}
+
+func (a *brokerAPI) ListAgents(ctx context.Context) ([]adminAgentResponse, error) {
+	var okResp listAgentsPayload
+	var errResp brokerAPIError
+
+	resp, err := a.http.R().
+		SetContext(ctx).
+		SetResult(&okResp).
+		SetError(&errResp).
+		Get("/v1/admin/agents")
+	if err != nil {
+		return nil, fmt.Errorf("list agents from broker: %w", err)
+	}
+	if resp.StatusCode() != http.StatusOK {
+		return nil, errors.New(errResp.format(resp.StatusCode()))
+	}
+	if okResp.Agents == nil {
+		return []adminAgentResponse{}, nil
+	}
+	return okResp.Agents, nil
+}
+
+func (a *brokerAPI) RevokeAgent(ctx context.Context, id string) (*adminAgentResponse, error) {
+	var okResp adminAgentResponse
+	var errResp brokerAPIError
+
+	resp, err := a.http.R().
+		SetContext(ctx).
+		SetPathParam("id", id).
+		SetResult(&okResp).
+		SetError(&errResp).
+		Post("/v1/admin/agents/{id}/revoke")
+	if err != nil {
+		return nil, fmt.Errorf("revoke agent %s on broker: %w", id, err)
+	}
+	if resp.StatusCode() != http.StatusOK {
+		return nil, errors.New(errResp.format(resp.StatusCode()))
+	}
+	return &okResp, nil
 }
 
 func formatPollWait(d time.Duration) string {

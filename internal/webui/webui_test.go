@@ -1186,3 +1186,63 @@ func TestAuditViewerFilteringPaginationHTMXAndZeroSecrets(t *testing.T) {
 		assertNoSecretLeak("GET "+p, string(b))
 	}
 }
+
+func TestHTMXConfigSwaps400And409AndAuditInvalidTimeRendersErrorPartial(t *testing.T) {
+	h := newWebHarness(t, false, 12*time.Hour)
+	client := h.newBrowserClient(false)
+	_, loginResp := h.loginClient(t, client, testApproverAliceToken, "")
+	loginResp.Body.Close()
+
+	// Full page layout must configure HTMX responseHandling to swap 400 and 409 before the [45].. fallback rule.
+	pageResp, err := client.Get(h.server.URL + "/audit")
+	if err != nil {
+		t.Fatalf("GET /audit: %v", err)
+	}
+	pageBytes, _ := io.ReadAll(pageResp.Body)
+	pageResp.Body.Close()
+	pageHTML := string(pageBytes)
+	if pageResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /audit, got %d", pageResp.StatusCode)
+	}
+
+	idx400 := strings.Index(pageHTML, `{"code":"400","swap":true}`)
+	idx409 := strings.Index(pageHTML, `{"code":"409","swap":true}`)
+	idx45 := strings.Index(pageHTML, `{"code":"[45]..","swap":false,"error":true}`)
+	if idx400 < 0 {
+		t.Fatalf("expected layout htmx-config to allow 400 swap, got:\n%s", pageHTML)
+	}
+	if idx409 < 0 {
+		t.Fatalf("expected layout htmx-config to allow 409 swap, got:\n%s", pageHTML)
+	}
+	if idx45 < 0 || idx400 >= idx45 || idx409 >= idx45 {
+		t.Fatalf("expected 400 and 409 swap rules before [45].. fallback rule (400=%d 409=%d [45]..=%d)", idx400, idx409, idx45)
+	}
+
+	// HTMX GET /audit with invalid from/to returns HTTP 400 partial containing FilterError.
+	for _, tc := range []struct {
+		query   string
+		wantErr string
+	}{
+		{"from=not-a-timestamp", "invalid from time"},
+		{"to=still-bad", "invalid to time"},
+	} {
+		req, _ := http.NewRequest(http.MethodGet, h.server.URL+"/audit?"+tc.query, nil)
+		req.Header.Set("HX-Request", "true")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("HTMX GET /audit?%s: %v", tc.query, err)
+		}
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		body := string(bodyBytes)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for /audit?%s, got %d: %s", tc.query, resp.StatusCode, body)
+		}
+		if strings.Contains(body, "<!DOCTYPE html>") {
+			t.Fatalf("expected partial fragment for HTMX /audit?%s, got full page", tc.query)
+		}
+		if !strings.Contains(body, tc.wantErr) {
+			t.Fatalf("expected FilterError %q in /audit?%s partial, got:\n%s", tc.wantErr, tc.query, body)
+		}
+	}
+}

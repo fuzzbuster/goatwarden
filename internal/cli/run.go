@@ -292,20 +292,11 @@ func runChildProcess(
 }
 
 func copyChildStream(dst io.Writer, src io.Reader, secretValues []string) error {
-	w, err := wrapChildOutputWriter(dst, secretValues)
-	if err != nil {
-		return err
-	}
+	w := scrub.NewWriter(dst, secretValues)
 	_, copyErr := io.Copy(w, src)
 	closeErr := w.Close()
 	if copyErr != nil {
 		return copyErr
 	}
 	return closeErr
-}
-
-// wrapChildOutputWriter wraps child stdout/stderr before streaming bytes to the output destination.
-// Streaming output scrubbing integrates at this seam.
-func wrapChildOutputWriter(dst io.Writer, secretValues []string) (io.WriteCloser, error) {
-	return scrub.NewWriter(dst, secretValues), nil
 }

@@ -30,6 +30,7 @@ const testApproverToken = "appr_super_secret_token_0123456789"
 
 type testHarness struct {
 	t        *testing.T
+	broker   *broker.Broker
 	server   *httptest.Server
 	db       *ent.Client
 	dbPath   string
@@ -72,6 +73,7 @@ func newTestHarness(t *testing.T, secrets map[string]map[string]string) *testHar
 
 	return &testHarness{
 		t:        t,
+		broker:   b,
 		server:   srv,
 		db:       db,
 		dbPath:   dbPath,
@@ -526,5 +528,95 @@ func TestRedeemCrossAgentIsolation(t *testing.T) {
 	resp, body := h.doJSON(http.MethodPost, "/v1/requests/"+reqID+"/redeem", keyA, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 for owning agent, got %d: %s", resp.StatusCode, string(body))
+	}
+}
+
+func TestClientIPExtractedFromXFFBehindTrustedProxy(t *testing.T) {
+	h := newTestHarness(t, map[string]map[string]string{
+		"prod": {"STRIPE_KEY": "sk_live_test"},
+	})
+	_, apiKey := h.createAgent("xff-agent")
+
+	payload := `{"secret_refs":["prod/STRIPE_KEY"],"mode":"cli","command":["stripe","charges","list"]}`
+
+	// 1. Proxied from Caddy on internal Docker/private/loopback network: X-Forwarded-For is extracted.
+	req, err := http.NewRequest(http.MethodPost, h.server.URL+"/v1/requests", strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Forwarded-For", "203.0.113.42, 172.18.0.2")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/requests: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", resp.StatusCode, string(body))
+	}
+
+	var created broker.AccessRequestView
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("unmarshal access request: %v", err)
+	}
+	if created.ClientIP != "203.0.113.42" {
+		t.Fatalf("AccessRequest.client_ip = %q, want %q", created.ClientIP, "203.0.113.42")
+	}
+
+	auditResp, auditBody := h.doJSON(http.MethodGet, "/v1/audit?request_id="+created.ID, testApproverToken, nil)
+	if auditResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/audit status=%d body=%s", auditResp.StatusCode, string(auditBody))
+	}
+	var auditList broker.AuditListResponse
+	if err := json.Unmarshal(auditBody, &auditList); err != nil {
+		t.Fatalf("unmarshal audit events: %v", err)
+	}
+	if len(auditList.Events) == 0 {
+		t.Fatalf("expected audit events for request %s", created.ID)
+	}
+	for _, ev := range auditList.Events {
+		if ev.ClientIP == nil || *ev.ClientIP != "203.0.113.42" {
+			t.Fatalf("AuditEvent %s client_ip = %v, want %q", ev.EventType, ev.ClientIP, "203.0.113.42")
+		}
+	}
+
+	// 2. Direct connection from untrusted public peer ignores spoofed X-Forwarded-For and uses RemoteAddr.
+	directReq := httptest.NewRequest(http.MethodPost, "/v1/requests", strings.NewReader(payload))
+	directReq.RemoteAddr = "198.51.100.7:54321"
+	directReq.Header.Set("Authorization", "Bearer "+apiKey)
+	directReq.Header.Set("Content-Type", "application/json")
+	directReq.Header.Set("X-Forwarded-For", "203.0.113.99")
+	rec := httptest.NewRecorder()
+	h.broker.Handler().ServeHTTP(rec, directReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for direct request, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var directCreated broker.AccessRequestView
+	if err := json.Unmarshal(rec.Body.Bytes(), &directCreated); err != nil {
+		t.Fatalf("unmarshal direct access request: %v", err)
+	}
+	if directCreated.ClientIP != "198.51.100.7" {
+		t.Fatalf("direct untrusted peer AccessRequest.client_ip = %q, want %q", directCreated.ClientIP, "198.51.100.7")
+	}
+
+	// 3. Trusted peer without X-Forwarded-For falls back to RemoteAddr.
+	noXFFReq := httptest.NewRequest(http.MethodPost, "/v1/requests", strings.NewReader(payload))
+	noXFFReq.RemoteAddr = "10.0.0.15:44444"
+	noXFFReq.Header.Set("Authorization", "Bearer "+apiKey)
+	noXFFReq.Header.Set("Content-Type", "application/json")
+	recNoXFF := httptest.NewRecorder()
+	h.broker.Handler().ServeHTTP(recNoXFF, noXFFReq)
+	if recNoXFF.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for no-XFF request, got %d: %s", recNoXFF.Code, recNoXFF.Body.String())
+	}
+	var noXFFCreated broker.AccessRequestView
+	if err := json.Unmarshal(recNoXFF.Body.Bytes(), &noXFFCreated); err != nil {
+		t.Fatalf("unmarshal no-XFF access request: %v", err)
+	}
+	if noXFFCreated.ClientIP != "10.0.0.15" {
+		t.Fatalf("no-XFF AccessRequest.client_ip = %q, want %q", noXFFCreated.ClientIP, "10.0.0.15")
 	}
 }

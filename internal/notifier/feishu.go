@@ -33,6 +33,7 @@ type FeishuNotifier struct {
 	webhookURL string
 	secret     string
 	clock      clock.Clock
+	timeout    time.Duration
 	client     *resty.Client
 }
 
@@ -107,6 +108,7 @@ func NewFeishuNotifier(opts FeishuOptions) (*FeishuNotifier, error) {
 		webhookURL: webhookURL,
 		secret:     opts.Secret,
 		clock:      clk,
+		timeout:    opts.Timeout,
 		client:     newRestyClient(opts.HTTPClient, opts.Timeout),
 	}, nil
 }
@@ -114,6 +116,11 @@ func NewFeishuNotifier(opts FeishuOptions) (*FeishuNotifier, error) {
 // Name returns the configured Notifier name for structured logging.
 func (f *FeishuNotifier) Name() string {
 	return f.name
+}
+
+// Timeout returns the per-Notifier delivery timeout, or 0 when using the Dispatcher default.
+func (f *FeishuNotifier) Timeout() time.Duration {
+	return f.timeout
 }
 
 // Notify posts a formatted interactive card for the pending Access Request to Feishu.
