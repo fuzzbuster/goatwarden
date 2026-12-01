@@ -1,0 +1,20 @@
+{{define "content"}}
+<section class="card">
+  <div class="page-header">
+    <h1>Goatwarden Approver Sign In</h1>
+  </div>
+  <p class="muted">Enter your Approver Token to review pending Access Requests and Audit Events.</p>
+  {{- if .Error}}
+  <div class="alert alert-error" role="alert">{{.Error}}</div>
+  {{- end}}
+  <form method="POST" action="/login">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="next" value="{{.Next}}">
+    <div class="form-group">
+      <label for="token">Approver Token</label>
+      <input id="token" name="token" type="password" autocomplete="current-password" required autofocus placeholder="Enter Approver Token">
+    </div>
+    <button type="submit" class="btn btn-primary" style="width:100%;">Sign In</button>
+  </form>
+</section>
+{{end}}

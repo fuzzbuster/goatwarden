@@ -1,0 +1,80 @@
+{{define "approval_decision_partial"}}
+<section id="approval-decision-panel" class="card">
+  <div class="page-header" style="margin-bottom:0.75rem;">
+    <div>
+      <strong>Status:</strong>
+      <span class="badge {{.Request.StatusClass}}" style="margin-left:0.4rem;">{{.Request.Status}}</span>
+    </div>
+    <div class="muted">
+      {{- if eq .Request.Status "pending"}}
+      Expires: <span data-expires-at="{{.Request.ExpiresAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{.Request.CountdownText}}</span>
+      ({{.Request.ExpiresAt.UTC.Format "2006-01-02 15:04:05 UTC"}})
+      {{- else if .Request.DecidedAt}}
+      Decided at {{.Request.DecidedAt.UTC.Format "2006-01-02 15:04:05 UTC"}}
+      {{- end}}
+    </div>
+  </div>
+
+  {{- if .ConflictMessage}}
+  <div class="alert alert-warn" role="alert">{{.ConflictMessage}}</div>
+  {{- end}}
+  {{- if .SuccessMessage}}
+  <div class="alert alert-ok" role="status">{{.SuccessMessage}}</div>
+  {{- end}}
+
+  {{- if eq .Request.Status "pending"}}
+  <div class="decision-actions">
+    <form method="POST"
+          action="/approvals/{{.Request.ID}}/approve"
+          hx-post="/approvals/{{.Request.ID}}/approve"
+          hx-target="#approval-decision-panel"
+          hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="approve-note">Approval Note (optional)</label>
+        <input id="approve-note" name="note" type="text" placeholder="Optional note for Audit Event">
+      </div>
+      <button type="submit" class="btn btn-approve" style="width:100%;">Approve Access Request</button>
+    </form>
+
+    <form method="POST"
+          action="/approvals/{{.Request.ID}}/deny"
+          hx-post="/approvals/{{.Request.ID}}/deny"
+          hx-target="#approval-decision-panel"
+          hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="deny-note">Denial Reason (optional)</label>
+        <input id="deny-note" name="note" type="text" placeholder="Optional denial reason for Audit Event">
+      </div>
+      <button type="submit" class="btn btn-deny" style="width:100%;">Deny Access Request</button>
+    </form>
+  </div>
+  {{- else}}
+  <dl class="dl-grid" style="margin-bottom:0;">
+    {{- if .Request.ApproverText}}
+    <div class="dl-item">
+      <dt>Approver</dt>
+      <dd>{{.Request.ApproverText}}</dd>
+    </div>
+    {{- end}}
+    {{- if .Request.DecisionNoteTxt}}
+    <div class="dl-item">
+      <dt>Decision Note</dt>
+      <dd>{{.Request.DecisionNoteTxt}}</dd>
+    </div>
+    {{- end}}
+    {{- if .Request.Grant}}
+    <div class="dl-item">
+      <dt>Grant</dt>
+      <dd class="mono">{{.Request.Grant.ID}} ({{.Request.Grant.Mode}}, remaining {{.Request.Grant.RemainingUses}}/{{.Request.Grant.MaxUses}})</dd>
+    </div>
+    <div class="dl-item">
+      <dt>Grant Expiry</dt>
+      <dd>{{.Request.Grant.ExpiresAt.UTC.Format "2006-01-02 15:04:05 UTC"}}</dd>
+    </div>
+    {{- end}}
+  </dl>
+  {{- end}}
+</section>
+{{end}}

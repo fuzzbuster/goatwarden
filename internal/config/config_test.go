@@ -375,3 +375,179 @@ provider:
 		t.Fatalf("expected configured namespaces %v, got %v", want, got)
 	}
 }
+
+func TestParseYAMLConfigWebDefaultsAndOverrides(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+server:
+  listen_addr: ":8080"
+`))
+	if err != nil {
+		t.Fatalf("parse default config: %v", err)
+	}
+	if !cfg.Web.IsCookieSecure() {
+		t.Fatalf("expected web.cookie_secure to default to true")
+	}
+	if cfg.Web.SessionTTL != 12*time.Hour {
+		t.Fatalf("expected default web.session_ttl 12h, got %s", cfg.Web.SessionTTL)
+	}
+
+	override, err := config.Parse([]byte(`
+web:
+  session_secret: "my-super-secret-signing-key"
+  cookie_secure: false
+  session_ttl: 2h
+`))
+	if err != nil {
+		t.Fatalf("parse web override config: %v", err)
+	}
+	if override.Web.SessionSecret != "my-super-secret-signing-key" {
+		t.Fatalf("unexpected web.session_secret: %q", override.Web.SessionSecret)
+	}
+	if override.Web.IsCookieSecure() {
+		t.Fatalf("expected web.cookie_secure=false to be respected")
+	}
+	if override.Web.SessionTTL != 2*time.Hour {
+		t.Fatalf("expected web.session_ttl 2h, got %s", override.Web.SessionTTL)
+	}
+
+	if _, err := config.Parse([]byte(`
+web:
+  session_ttl: -5m
+`)); err == nil {
+		t.Fatalf("expected error for negative web.session_ttl")
+	}
+}
+
+func TestParseYAMLConfigNotifiersAndExternalURL(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+server:
+  external_url: "https://gw.example.com/"
+notifiers:
+  timeout: 4s
+  webhooks:
+    - name: "ops-hook"
+      url: "https://hooks.example.com/gw"
+      secret: "whsec_123"
+      headers:
+        X-Source: "goatwarden"
+  telegram:
+    bot_token: "123456:BOT_TOKEN"
+    chat_id: "1001"
+    chat_ids: ["1002", "1001"]
+  feishu:
+    webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/abc"
+    secret: "feishu-secret"
+`))
+	if err != nil {
+		t.Fatalf("Parse notifiers config failed: %v", err)
+	}
+	if cfg.Server.ExternalURL != "https://gw.example.com" {
+		t.Fatalf("server.external_url = %q, want https://gw.example.com", cfg.Server.ExternalURL)
+	}
+	if cfg.Notifiers.Timeout != 4*time.Second {
+		t.Fatalf("notifiers.timeout = %s, want 4s", cfg.Notifiers.Timeout)
+	}
+	if len(cfg.Notifiers.Webhooks) != 1 || cfg.Notifiers.Webhooks[0].Name != "ops-hook" || cfg.Notifiers.Webhooks[0].Headers["X-Source"] != "goatwarden" {
+		t.Fatalf("unexpected webhooks config: %+v", cfg.Notifiers.Webhooks)
+	}
+	if cfg.Notifiers.Telegram == nil {
+		t.Fatalf("expected telegram config to be non-nil")
+	}
+	if cfg.Notifiers.Telegram.APIBaseURL != "https://api.telegram.org" {
+		t.Fatalf("expected default telegram api_base_url, got %q", cfg.Notifiers.Telegram.APIBaseURL)
+	}
+	if len(cfg.Notifiers.Telegram.ChatIDs) != 2 || cfg.Notifiers.Telegram.ChatIDs[0] != "1001" || cfg.Notifiers.Telegram.ChatIDs[1] != "1002" {
+		t.Fatalf("unexpected merged telegram chat_ids: %v", cfg.Notifiers.Telegram.ChatIDs)
+	}
+	if cfg.Notifiers.Feishu == nil || cfg.Notifiers.Feishu.WebhookURL != "https://open.feishu.cn/open-apis/bot/v2/hook/abc" || cfg.Notifiers.Feishu.Secret != "feishu-secret" {
+		t.Fatalf("unexpected feishu config: %+v", cfg.Notifiers.Feishu)
+	}
+}
+
+func TestParseYAMLConfigRejectsInvalidNotifiersAndExternalURL(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "invalid server.external_url",
+			yaml: `
+server:
+  external_url: "ftp://gw.example.com"
+`,
+		},
+		{
+			name: "negative notifiers.timeout",
+			yaml: `
+notifiers:
+  timeout: -1s
+`,
+		},
+		{
+			name: "webhook missing url",
+			yaml: `
+notifiers:
+  webhooks:
+    - name: "missing-url"
+`,
+		},
+		{
+			name: "webhook invalid url",
+			yaml: `
+notifiers:
+  webhooks:
+    - url: "not-a-url"
+`,
+		},
+		{
+			name: "telegram missing bot_token",
+			yaml: `
+notifiers:
+  telegram:
+    chat_ids: ["1001"]
+`,
+		},
+		{
+			name: "telegram missing chat_ids",
+			yaml: `
+notifiers:
+  telegram:
+    bot_token: "123:ABC"
+`,
+		},
+		{
+			name: "telegram invalid api_base_url",
+			yaml: `
+notifiers:
+  telegram:
+    bot_token: "123:ABC"
+    chat_ids: ["1001"]
+    api_base_url: "ssh://bad"
+`,
+		},
+		{
+			name: "feishu missing webhook_url",
+			yaml: `
+notifiers:
+  feishu:
+    secret: "only-secret"
+`,
+		},
+		{
+			name: "feishu invalid webhook_url",
+			yaml: `
+notifiers:
+  feishu:
+    webhook_url: "ftp://open.feishu.cn/hook"
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(tc.yaml)); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

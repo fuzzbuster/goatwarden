@@ -1,0 +1,42 @@
+{{define "approvals_list_partial"}}
+<div id="approval-queue"
+     hx-get="/approvals?status={{.Status}}"
+     hx-trigger="every 3s"
+     hx-swap="outerHTML">
+  {{- if eq (len .Approvals) 0}}
+  <div class="card empty-state">
+    <p>No {{.Status}} Access Requests.</p>
+  </div>
+  {{- else}}
+  {{- range .Approvals}}
+  <article class="card">
+    <div class="page-header" style="margin-bottom:0.5rem;">
+      <div>
+        <strong>{{if .AgentName}}{{.AgentName}}{{else}}{{.AgentID}}{{end}}</strong>
+        <span class="badge {{.StatusClass}}" style="margin-left:0.5rem;">{{.Status}}</span>
+        <span class="badge badge-neutral" style="margin-left:0.35rem;">{{.Mode}}</span>
+      </div>
+      <div class="muted">
+        <span data-expires-at="{{.ExpiresAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{.CountdownText}}</span>
+        &middot;
+        <a class="btn btn-sm btn-primary" href="/approvals/{{.ID}}">Inspect</a>
+      </div>
+    </div>
+    <div>
+      <span class="muted">Secret References:</span>
+      <ul class="pill-list">
+        {{- range .SecretRefs}}
+        <li class="pill">{{.}}</li>
+        {{- end}}
+      </ul>
+    </div>
+    <pre class="code-block"><code>{{.CommandDisplay}}</code></pre>
+    {{- if .ReasonText}}
+    <p class="muted" style="margin:0.6rem 0 0;">Reason: {{.ReasonText}}</p>
+    {{- end}}
+    <p class="muted mono" style="margin:0.5rem 0 0;">ID: <a href="/approvals/{{.ID}}">{{.ID}}</a> &middot; Client IP: {{.ClientIP}} &middot; Created: {{.CreatedAt.UTC.Format "2006-01-02 15:04:05 UTC"}}</p>
+  </article>
+  {{- end}}
+  {{- end}}
+</div>
+{{end}}

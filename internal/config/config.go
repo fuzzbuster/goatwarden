@@ -17,9 +17,26 @@ type Config struct {
 	Server    ServerConfig     `yaml:"server"`
 	Database  DatabaseConfig   `yaml:"database"`
 	Log       LogConfig        `yaml:"log"`
+	Web       WebConfig        `yaml:"web"`
 	Approvers []ApproverConfig `yaml:"approvers"`
 	Provider  ProviderConfig   `yaml:"provider"`
 	Policy    PolicyConfig     `yaml:"policy"`
+	Notifiers NotifiersConfig  `yaml:"notifiers"`
+}
+
+type WebConfig struct {
+	SessionSecret string        `yaml:"session_secret"`
+	CookieSecure  *bool         `yaml:"cookie_secure"`
+	SessionTTL    time.Duration `yaml:"session_ttl"`
+}
+
+// IsCookieSecure reports whether Web session cookies should include the Secure attribute.
+// Defaults to true when omitted from YAML config.
+func (w WebConfig) IsCookieSecure() bool {
+	if w.CookieSecure == nil {
+		return true
+	}
+	return *w.CookieSecure
 }
 
 type ServerConfig struct {
@@ -68,13 +85,45 @@ type PolicyConfig struct {
 }
 
 type PolicyRuleConfig struct {
-	Name          string   `yaml:"name"`
-	Agents        []string `yaml:"agents"`
-	AgentTags     []string `yaml:"agent_tags"`
-	SecretRefs    []string `yaml:"secret_refs"`
-	Modes         []string `yaml:"modes"`
-	CommandRegex  string   `yaml:"command_regex"`
-	Effect        string   `yaml:"effect"`
+	Name         string   `yaml:"name"`
+	Agents       []string `yaml:"agents"`
+	AgentTags    []string `yaml:"agent_tags"`
+	SecretRefs   []string `yaml:"secret_refs"`
+	Modes        []string `yaml:"modes"`
+	CommandRegex string   `yaml:"command_regex"`
+	Effect       string   `yaml:"effect"`
+}
+
+// NotifiersConfig configures outbound Notifier channels invoked when an Access Request enters pending.
+type NotifiersConfig struct {
+	Timeout  time.Duration           `yaml:"timeout"`
+	Webhooks []WebhookNotifierConfig `yaml:"webhooks"`
+	Telegram *TelegramNotifierConfig `yaml:"telegram"`
+	Feishu   *FeishuNotifierConfig   `yaml:"feishu"`
+}
+
+type WebhookNotifierConfig struct {
+	Name    string            `yaml:"name"`
+	URL     string            `yaml:"url"`
+	Secret  string            `yaml:"secret"`
+	Headers map[string]string `yaml:"headers"`
+	Timeout time.Duration     `yaml:"timeout"`
+}
+
+type TelegramNotifierConfig struct {
+	Name       string        `yaml:"name"`
+	BotToken   string        `yaml:"bot_token"`
+	ChatID     string        `yaml:"chat_id"`
+	ChatIDs    []string      `yaml:"chat_ids"`
+	APIBaseURL string        `yaml:"api_base_url"`
+	Timeout    time.Duration `yaml:"timeout"`
+}
+
+type FeishuNotifierConfig struct {
+	Name       string        `yaml:"name"`
+	WebhookURL string        `yaml:"webhook_url"`
+	Secret     string        `yaml:"secret"`
+	Timeout    time.Duration `yaml:"timeout"`
 }
 
 // Load reads and validates a Broker YAML configuration file from disk.
@@ -104,6 +153,7 @@ func (c *Config) ApplyDefaults() {
 	if c.Server.ListenAddr == "" {
 		c.Server.ListenAddr = ":8080"
 	}
+	c.Server.ExternalURL = strings.TrimRight(strings.TrimSpace(c.Server.ExternalURL), "/")
 	if c.Server.RequestDefaultTTL <= 0 {
 		c.Server.RequestDefaultTTL = 5 * time.Minute
 	}
@@ -119,6 +169,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Log.Level == "" {
 		c.Log.Level = "info"
 	}
+	if c.Web.SessionTTL == 0 {
+		c.Web.SessionTTL = 12 * time.Hour
+	}
 	if c.Provider.Type == "" {
 		c.Provider.Type = "memory"
 	} else {
@@ -129,6 +182,15 @@ func (c *Config) ApplyDefaults() {
 			ns.SecretPath = "/"
 			c.Provider.Namespaces[name] = ns
 		}
+	}
+	if c.Notifiers.Timeout == 0 {
+		c.Notifiers.Timeout = 5 * time.Second
+	}
+	if c.Notifiers.Telegram != nil {
+		if strings.TrimSpace(c.Notifiers.Telegram.APIBaseURL) == "" {
+			c.Notifiers.Telegram.APIBaseURL = "https://api.telegram.org"
+		}
+		c.Notifiers.Telegram.ChatIDs = mergeUniqueStrings(c.Notifiers.Telegram.ChatID, c.Notifiers.Telegram.ChatIDs)
 	}
 }
 
@@ -176,9 +238,17 @@ func (p PolicyConfig) BuildEngine() (*policy.Engine, error) {
 
 // Validate checks required Broker configuration invariants.
 func (c *Config) Validate() error {
+	if c.Server.ExternalURL != "" {
+		if err := validateHTTPURL(c.Server.ExternalURL, "server.external_url"); err != nil {
+			return err
+		}
+	}
 	if c.Server.RequestDefaultTTL > c.Server.RequestMaxTTL {
 		return fmt.Errorf("server.request_default_ttl (%s) exceeds server.request_max_ttl (%s)",
 			c.Server.RequestDefaultTTL, c.Server.RequestMaxTTL)
+	}
+	if c.Web.SessionTTL < 0 {
+		return fmt.Errorf("web.session_ttl (%s) must be positive", c.Web.SessionTTL)
 	}
 	seenApprovers := make(map[string]struct{}, len(c.Approvers))
 	for i, a := range c.Approvers {
@@ -199,7 +269,81 @@ func (c *Config) Validate() error {
 	if err := c.validateProvider(); err != nil {
 		return err
 	}
+	if err := c.validateNotifiers(); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (c *Config) validateNotifiers() error {
+	if c.Notifiers.Timeout < 0 {
+		return fmt.Errorf("notifiers.timeout must not be negative")
+	}
+	for i, wh := range c.Notifiers.Webhooks {
+		if err := validateHTTPURL(wh.URL, fmt.Sprintf("notifiers.webhooks[%d].url", i)); err != nil {
+			return err
+		}
+		if wh.Timeout < 0 {
+			return fmt.Errorf("notifiers.webhooks[%d].timeout must not be negative", i)
+		}
+	}
+	if tg := c.Notifiers.Telegram; tg != nil {
+		if strings.TrimSpace(tg.BotToken) == "" {
+			return fmt.Errorf("notifiers.telegram.bot_token must not be empty")
+		}
+		chatIDs := mergeUniqueStrings(tg.ChatID, tg.ChatIDs)
+		if len(chatIDs) == 0 {
+			return fmt.Errorf("notifiers.telegram requires at least one chat_id or chat_ids entry")
+		}
+		if err := validateHTTPURL(tg.APIBaseURL, "notifiers.telegram.api_base_url"); err != nil {
+			return err
+		}
+		if tg.Timeout < 0 {
+			return fmt.Errorf("notifiers.telegram.timeout must not be negative")
+		}
+	}
+	if fs := c.Notifiers.Feishu; fs != nil {
+		if err := validateHTTPURL(fs.WebhookURL, "notifiers.feishu.webhook_url"); err != nil {
+			return err
+		}
+		if fs.Timeout < 0 {
+			return fmt.Errorf("notifiers.feishu.timeout must not be negative")
+		}
+	}
+	return nil
+}
+
+func validateHTTPURL(raw, fieldName string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s must not be empty", fieldName)
+	}
+	parsedURL, err := url.Parse(trimmed)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+		return fmt.Errorf("%s must be a valid http or https URL", fieldName)
+	}
+	return nil
+}
+
+func mergeUniqueStrings(single string, list []string) []string {
+	seen := make(map[string]struct{}, len(list)+1)
+	out := make([]string, 0, len(list)+1)
+	if trimmed := strings.TrimSpace(single); trimmed != "" {
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	for _, s := range list {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 func (c *Config) validateProvider() error {

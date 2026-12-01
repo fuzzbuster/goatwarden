@@ -81,6 +81,7 @@ type Broker struct {
 	notifier          PendingNotifier
 	waiters           *requestWaiterHub
 	approvers         []approverEntry
+	sessionAuth       ApproverSessionAuthenticator
 	requestDefaultTTL time.Duration
 	requestMaxTTL     time.Duration
 	grantTTL          time.Duration

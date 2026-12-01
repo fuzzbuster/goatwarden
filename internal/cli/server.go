@@ -15,8 +15,11 @@ import (
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
+	"github.com/goatwarden/goatwarden/internal/ent"
+	"github.com/goatwarden/goatwarden/internal/notifier"
 	"github.com/goatwarden/goatwarden/internal/provider"
 	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/webui"
 	"github.com/spf13/cobra"
 )
 
@@ -55,28 +58,7 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 	defer func() { _ = db.Close() }()
 
 	clk := clock.RealClock{}
-	secretProvider, err := BuildSecretProvider(cfg.Provider, clk)
-	if err != nil {
-		return err
-	}
-
-	policyEngine, err := cfg.Policy.BuildEngine()
-	if err != nil {
-		return err
-	}
-
-	b, err := broker.New(broker.Options{
-		DB:                db,
-		Provider:          secretProvider,
-		Policy:            policyEngine,
-		Namespaces:        cfg.Provider.ConfiguredNamespaces(),
-		Clock:             clk,
-		Logger:            logger,
-		Approvers:         cfg.Approvers,
-		RequestDefaultTTL: cfg.Server.RequestDefaultTTL,
-		RequestMaxTTL:     cfg.Server.RequestMaxTTL,
-		GrantTTL:          cfg.Server.GrantTTL,
-	})
+	b, err := BuildBroker(cfg, db, clk, logger)
 	if err != nil {
 		return err
 	}
@@ -109,6 +91,53 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 	}
 }
 
+// BuildBroker constructs a Goatwarden Broker from YAML config and mounts the embedded HTMX Web UI.
+func BuildBroker(cfg *config.Config, db *ent.Client, clk clock.Clock, logger *slog.Logger) (*broker.Broker, error) {
+	secretProvider, err := BuildSecretProvider(cfg.Provider, clk)
+	if err != nil {
+		return nil, err
+	}
+
+	policyEngine, err := cfg.Policy.BuildEngine()
+	if err != nil {
+		return nil, err
+	}
+
+	pendingNotifier, err := BuildPendingNotifier(cfg.Notifiers, cfg.Server.ExternalURL, clk, logger)
+	if err != nil {
+		return nil, err
+	}
+
+	b, err := broker.New(broker.Options{
+		DB:                db,
+		Provider:          secretProvider,
+		Policy:            policyEngine,
+		Namespaces:        cfg.Provider.ConfiguredNamespaces(),
+		Clock:             clk,
+		Logger:            logger,
+		Notifier:          pendingNotifier,
+		Approvers:         cfg.Approvers,
+		RequestDefaultTTL: cfg.Server.RequestDefaultTTL,
+		RequestMaxTTL:     cfg.Server.RequestMaxTTL,
+		GrantTTL:          cfg.Server.GrantTTL,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	cookieSecure := cfg.Web.IsCookieSecure()
+	if err := webui.Register(b, webui.Options{
+		SessionSecret: cfg.Web.SessionSecret,
+		CookieSecure:  &cookieSecure,
+		SessionTTL:    cfg.Web.SessionTTL,
+		Logger:        logger,
+	}); err != nil {
+		return nil, err
+	}
+
+	return b, nil
+}
+
 // BuildSecretProvider constructs the configured SecretProvider implementation from YAML config.
 func BuildSecretProvider(cfg config.ProviderConfig, clk clock.Clock) (provider.SecretProvider, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Type)) {
@@ -133,6 +162,87 @@ func BuildSecretProvider(cfg config.ProviderConfig, clk clock.Clock) (provider.S
 	default:
 		return nil, fmt.Errorf("unsupported secret provider type %q", cfg.Type)
 	}
+}
+
+// BuildPendingNotifier constructs the configured outbound Notifiers and wraps
+// them in a multi-Notifier fan-out Dispatcher implementing broker.PendingNotifier.
+// Returns nil when no Notifiers are configured.
+func BuildPendingNotifier(
+	cfg config.NotifiersConfig,
+	externalURL string,
+	clk clock.Clock,
+	logger *slog.Logger,
+) (broker.PendingNotifier, error) {
+	var targets []notifier.Notifier
+
+	for i, wh := range cfg.Webhooks {
+		name := strings.TrimSpace(wh.Name)
+		if name == "" {
+			name = fmt.Sprintf("webhook-%d", i+1)
+		}
+		timeout := wh.Timeout
+		if timeout <= 0 {
+			timeout = cfg.Timeout
+		}
+		n, err := notifier.NewWebhookNotifier(notifier.WebhookOptions{
+			Name:    name,
+			URL:     wh.URL,
+			Secret:  wh.Secret,
+			Headers: wh.Headers,
+			Timeout: timeout,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("build webhook notifier %q: %w", name, err)
+		}
+		targets = append(targets, n)
+	}
+
+	if tg := cfg.Telegram; tg != nil {
+		timeout := tg.Timeout
+		if timeout <= 0 {
+			timeout = cfg.Timeout
+		}
+		n, err := notifier.NewTelegramNotifier(notifier.TelegramOptions{
+			Name:       tg.Name,
+			BotToken:   tg.BotToken,
+			ChatIDs:    tg.ChatIDs,
+			APIBaseURL: tg.APIBaseURL,
+			Timeout:    timeout,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("build telegram notifier: %w", err)
+		}
+		targets = append(targets, n)
+	}
+
+	if fs := cfg.Feishu; fs != nil {
+		timeout := fs.Timeout
+		if timeout <= 0 {
+			timeout = cfg.Timeout
+		}
+		n, err := notifier.NewFeishuNotifier(notifier.FeishuOptions{
+			Name:       fs.Name,
+			WebhookURL: fs.WebhookURL,
+			Secret:     fs.Secret,
+			Clock:      clk,
+			Timeout:    timeout,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("build feishu notifier: %w", err)
+		}
+		targets = append(targets, n)
+	}
+
+	if len(targets) == 0 {
+		return nil, nil
+	}
+
+	return notifier.NewDispatcher(notifier.DispatcherOptions{
+		ExternalURL: externalURL,
+		Notifiers:   targets,
+		Timeout:     cfg.Timeout,
+		Logger:      logger,
+	}), nil
 }
 
 func newLogger(levelStr string) *slog.Logger {
