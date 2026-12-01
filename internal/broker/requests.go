@@ -246,13 +246,18 @@ func validateCreateAccessRequest(req *createAccessRequestBody) error {
 		if len(req.Command) == 0 || strings.TrimSpace(req.Command[0]) == "" {
 			return fmt.Errorf("cli mode requires a non-empty command argv array")
 		}
+		req.Action = ""
 	case string(accessrequest.ModeAPI):
 		req.Action = strings.TrimSpace(req.Action)
 		if req.Action == "" {
 			return fmt.Errorf("api mode requires a non-empty action description")
 		}
+		req.Command = nil
 	default:
 		return fmt.Errorf("mode must be 'cli' or 'api'")
+	}
+	if req.TTLSeconds < 0 {
+		return fmt.Errorf("ttl_seconds must not be negative")
 	}
 	return nil
 }

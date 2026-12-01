@@ -15,7 +15,6 @@ import (
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
-	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/spf13/cobra"
@@ -60,10 +59,16 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 		return err
 	}
 
+	policyEngine, err := cfg.Policy.BuildEngine()
+	if err != nil {
+		return err
+	}
+
 	b, err := broker.New(broker.Options{
 		DB:                db,
 		Provider:          secretProvider,
-		Policy:            policy.AutoApproveEvaluator{},
+		Policy:            policyEngine,
+		Namespaces:        cfg.Provider.ConfiguredNamespaces(),
 		Clock:             clock.RealClock{},
 		Logger:            logger,
 		Approvers:         cfg.Approvers,

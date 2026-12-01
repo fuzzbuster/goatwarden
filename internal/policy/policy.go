@@ -28,13 +28,18 @@ type EvalInput struct {
 // Evaluator evaluates an Access Request against configured Policy Rules.
 type Evaluator interface {
 	Evaluate(input EvalInput) Decision
+	EvaluateDiscovery(agent AgentContext, secretRef string) Decision
 }
 
 // AutoApproveEvaluator approves every Access Request unconditionally.
-// Used as the tracer-bullet evaluator before the full YAML Policy Engine is wired.
+// Used in tests that do not focus on Policy Rule enforcement.
 type AutoApproveEvaluator struct{}
 
 func (AutoApproveEvaluator) Evaluate(_ EvalInput) Decision {
+	return DecisionAutoApprove
+}
+
+func (AutoApproveEvaluator) EvaluateDiscovery(_ AgentContext, _ string) Decision {
 	return DecisionAutoApprove
 }
 
@@ -44,5 +49,9 @@ type StaticEvaluator struct {
 }
 
 func (s StaticEvaluator) Evaluate(_ EvalInput) Decision {
+	return s.Decision
+}
+
+func (s StaticEvaluator) EvaluateDiscovery(_ AgentContext, _ string) Decision {
 	return s.Decision
 }
