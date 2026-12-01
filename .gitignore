@@ -1,0 +1,19 @@
+# Binaries
+/goatwarden
+/bin/
+*.exe
+*.test
+*.out
+
+# Local runtime data & secrets
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+.env
+.env.local
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
