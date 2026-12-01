@@ -205,7 +205,15 @@ CGO_ENABLED=0 go test -count=1 ./...
 
 # Run with Go race detector
 go test -race -count=1 ./...
+
+# Run full real E2E against live Infisical OSS + Goatwarden Docker stack (OrbStack/Docker)
+./e2e/run.sh
+
+# Optionally also drive a real idle AI coding agent (e.g. Codex) via Herdr
+./e2e/run.sh --herdr-pane <PANE_ID>
 ```
+
+See [e2e/README.md](e2e/README.md) for details on the real container + Herdr agent E2E suite.
 
 ## Documentation
 

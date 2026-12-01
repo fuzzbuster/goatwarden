@@ -205,7 +205,15 @@ CGO_ENABLED=0 go test -count=1 ./...
 
 # 运行竞态检测测试
 go test -race -count=1 ./...
+
+# 在本地 OrbStack/Docker 上运行真实 Infisical OSS + Goatwarden 容器全链路 E2E 测试
+./e2e/run.sh
+
+# 可选：通过 Herdr 联动空闲 AI Agent（如 Codex）执行真实 Agent 端到端防泄露验证
+./e2e/run.sh --herdr-pane <PANE_ID>
 ```
+
+完整说明见 [e2e/README.md](e2e/README.md)。
 
 ## 相关文档
 

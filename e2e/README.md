@@ -1,0 +1,56 @@
+# Real End-to-End Test Suite (`e2e/`)
+
+Runs a zero-mock end-to-end test stack on local Docker / OrbStack:
+
+- **Secret Provider**: real `infisical/infisical:latest-postgres` + `postgres:16-alpine` + `redis:7-alpine`, bootstrapped headlessly via `POST /api/v1/admin/bootstrap` with a read-only (`viewer`) Universal Auth Machine Identity and 5 secrets across `dev:/`, `prod:/`, and `prod:/billing`.
+- **Broker**: built from the repository's production [`Dockerfile`](../Dockerfile) (`read_only: true`, `no-new-privileges`, non-root UID 10001) talking to `http://infisical:8080` over the Docker network.
+- **CLI & Notifier**: local static `goatwarden` CLI binary + local HTTP Webhook receiver verifying `X-Goatwarden-Signature-256` HMAC-SHA256 signatures.
+- **Optional Real AI Agent**: drives an idle coding agent (such as Codex or `pi`) inside [Herdr](https://herdr.dev) and verifies both real secret execution (via child SHA-256 hashes) and zero secret leakage in the agent's terminal transcript.
+
+## Prerequisites
+
+- Docker / OrbStack (`docker compose`)
+- Go 1.27+
+- Python 3 (standard library only, no `pip install` needed)
+- `curl`
+
+## Usage
+
+### 1. Full Real Stack E2E (Infisical + Goatwarden Broker + CLI + Web UI + Webhook)
+
+```sh
+./e2e/run.sh
+```
+
+What this verifies:
+1. Broker `/healthz` readiness
+2. `goatwarden admin agents create` / `list` (never re-exposes plaintext API key)
+3. `goatwarden list` against real Infisical (3 Namespaces, 5 Secret References, zero secret values)
+4. Auto-approved `dev/*` `goatwarden run` with rename mapping, real JIT fetch from Infisical, and raw / URL-encoded / Base64 output scrubbing on `stdout`/`stderr`
+5. `--env-file` (`gw://` template + static vars)
+6. Policy deny (`deny-prod-env-dump` → exit code `77`)
+7. Human-in-the-loop approval: HTTP long-poll → async HMAC-SHA256 Webhook delivery → HTMX Web UI CSRF `/login` → link-preview-safe `GET /approvals/{id}` → CSRF `POST /approvals/{id}/approve` → JIT fetch from root & `/billing` folders → special-character scrubbing → `one_shot` Grant replay rejected with HTTP `409`
+8. Human denial via `/v1/approvals/{id}/deny` → exit code `77`
+9. Immutable Audit Trail via `/v1/audit` and Web UI `/audit`
+10. Zero secrets at rest in raw SQLite files (`goatwarden.db`, `-wal`, `-shm`) and Broker container `debug` logs
+11. Immediate Agent revocation via `goatwarden admin agents revoke`
+
+### 2. Include a Real AI Coding Agent via Herdr
+
+Open an idle agent pane (e.g. Codex in `/tmp`) inside Herdr, inspect its pane ID with `herdr agent list`, and pass `--herdr-pane`:
+
+```sh
+./e2e/run.sh --herdr-pane w17:p1
+```
+
+### 3. Keep the Stack Running for Interactive Inspection
+
+```sh
+./e2e/run.sh --keep
+```
+
+Tear down later with:
+
+```sh
+docker compose -f e2e/docker-compose.yml --profile broker down -v
+```

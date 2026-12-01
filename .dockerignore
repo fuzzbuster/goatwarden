@@ -3,6 +3,7 @@
 .scratch
 .env
 docs
+e2e
 deploy/goatwarden.yaml
 *.db
 *.db-shm
