@@ -466,3 +466,51 @@ func TestBrokerHTTPSeamSlowAndFailingNotifiersNeverBlockOrFailRequestCreation(t 
 		t.Fatalf("expected slog output to record both failing-webhook and slow-webhook errors, got:\n%s", logs)
 	}
 }
+
+type deadlineCapturingNotifier struct {
+	dispatchTimeout time.Duration
+	remainingCh     chan time.Duration
+}
+
+func (n *deadlineCapturingNotifier) DispatchTimeout() time.Duration {
+	return n.dispatchTimeout
+}
+
+func (n *deadlineCapturingNotifier) NotifyPending(ctx context.Context, _ broker.PendingRequestEvent) error {
+	dl, ok := ctx.Deadline()
+	if !ok {
+		n.remainingCh <- 0
+		return nil
+	}
+	n.remainingCh <- time.Until(dl)
+	return nil
+}
+
+func TestBrokerRespectsNotifierDispatchTimeoutBeyondTenSeconds(t *testing.T) {
+	clk := clock.NewFake(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+	logBuf := &syncBuffer{}
+
+	capNotifier := &deadlineCapturingNotifier{
+		dispatchTimeout: 25 * time.Second,
+		remainingCh:     make(chan time.Duration, 1),
+	}
+
+	h := newBrokerNotifierHarness(t, capNotifier, clk, logBuf)
+	status, _ := h.submitAccessRequest(t, map[string]any{
+		"secret_refs": []string{"prod/STRIPE_KEY"},
+		"mode":        "cli",
+		"command":     []string{"stripe", "charges", "list"},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST /v1/requests status = %d, want 201", status)
+	}
+
+	select {
+	case rem := <-capNotifier.remainingCh:
+		if rem < 20*time.Second {
+			t.Fatalf("Broker passed notify context with remaining deadline %s, want >= 20s (must not truncate to 10s)", rem)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for NotifyPending invocation")
+	}
+}

@@ -37,6 +37,7 @@ type WebhookNotifier struct {
 	url     string
 	secret  string
 	headers map[string]string
+	timeout time.Duration
 	client  *resty.Client
 }
 
@@ -83,6 +84,7 @@ func NewWebhookNotifier(opts WebhookOptions) (*WebhookNotifier, error) {
 		url:     targetURL,
 		secret:  opts.Secret,
 		headers: headers,
+		timeout: opts.Timeout,
 		client:  newRestyClient(opts.HTTPClient, opts.Timeout),
 	}, nil
 }
@@ -90,6 +92,11 @@ func NewWebhookNotifier(opts WebhookOptions) (*WebhookNotifier, error) {
 // Name returns the configured Notifier name for structured logging.
 func (w *WebhookNotifier) Name() string {
 	return w.name
+}
+
+// Timeout returns the per-Notifier delivery timeout, or 0 when using the Dispatcher default.
+func (w *WebhookNotifier) Timeout() time.Duration {
+	return w.timeout
 }
 
 // Notify posts a pending Access Request payload to the configured webhook URL.

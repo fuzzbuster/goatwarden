@@ -68,7 +68,7 @@ func (b *Broker) handleRedeemRequest(c echo.Context) error {
 	}
 
 	// Atomically reserve a single use via conditional UPDATE (CAS).
-	// Ensures at most one concurrent caller succeeds and expired Grants are rejected.
+	// Ensures at most one concurrent Agent succeeds and expired Grants are rejected.
 	affected, err := b.db.Grant.Update().
 		Where(
 			grant.IDEQ(g.ID),

@@ -38,6 +38,12 @@ type Notifier interface {
 	Notify(ctx context.Context, req PendingRequest) error
 }
 
+// TimeoutProvider is optionally implemented by Notifiers that configure their own
+// per-channel delivery timeout overriding the Dispatcher default.
+type TimeoutProvider interface {
+	Timeout() time.Duration
+}
+
 // BuildApprovalURL returns the Web approval page link for an Access Request.
 func BuildApprovalURL(externalURL, requestID string) string {
 	base := strings.TrimRight(strings.TrimSpace(externalURL), "/")

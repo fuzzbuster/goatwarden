@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -175,11 +176,16 @@ func TestDockerfileMultiStageStaticNonRootBuild(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read go.mod: %v", err)
 	}
-	goVerMatch := regexp.MustCompile(`(?m)^go\s+(\d+\.\d+)`).FindStringSubmatch(string(goModBytes))
-	if len(goVerMatch) < 2 {
+	goVerMatch := regexp.MustCompile(`(?m)^go\s+(\d+)\.(\d+)`).FindStringSubmatch(string(goModBytes))
+	if len(goVerMatch) < 3 {
 		t.Fatalf("could not parse go version from go.mod")
 	}
-	wantGoMajorMinor := goVerMatch[1]
+	wantGoMajorMinor := goVerMatch[1] + "." + goVerMatch[2]
+	major, _ := strconv.Atoi(goVerMatch[1])
+	minor, _ := strconv.Atoi(goVerMatch[2])
+	if major < 1 || (major == 1 && minor < 27) {
+		t.Fatalf("go.mod Go version = %s, want >= 1.27", wantGoMajorMinor)
+	}
 
 	raw, err := os.ReadFile(filepath.Join("..", "Dockerfile"))
 	if err != nil {

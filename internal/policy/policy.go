@@ -42,16 +42,3 @@ func (AutoApproveEvaluator) Evaluate(_ EvalInput) Decision {
 func (AutoApproveEvaluator) EvaluateDiscovery(_ AgentContext, _ string) Decision {
 	return DecisionAutoApprove
 }
-
-// StaticEvaluator always returns a fixed Decision (useful in tests).
-type StaticEvaluator struct {
-	Decision Decision
-}
-
-func (s StaticEvaluator) Evaluate(_ EvalInput) Decision {
-	return s.Decision
-}
-
-func (s StaticEvaluator) EvaluateDiscovery(_ AgentContext, _ string) Decision {
-	return s.Decision
-}

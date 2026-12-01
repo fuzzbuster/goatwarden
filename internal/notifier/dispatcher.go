@@ -56,9 +56,28 @@ func NewDispatcher(opts DispatcherOptions) *Dispatcher {
 	}
 }
 
-// Count returns the number of configured outbound Notifiers.
-func (d *Dispatcher) Count() int {
-	return len(d.notifiers)
+const dispatchTimeoutBuffer = time.Second
+
+// DispatchTimeout returns an upper-bound timeout covering the longest configured
+// per-Notifier timeout (or the Dispatcher default) plus a small buffer so each
+// Notifier's own deadline governs cleanly.
+func (d *Dispatcher) DispatchTimeout() time.Duration {
+	maxTimeout := d.timeout
+	for _, n := range d.notifiers {
+		if t := d.effectiveTimeout(n); t > maxTimeout {
+			maxTimeout = t
+		}
+	}
+	return maxTimeout + dispatchTimeoutBuffer
+}
+
+func (d *Dispatcher) effectiveTimeout(target Notifier) time.Duration {
+	if tp, ok := target.(TimeoutProvider); ok {
+		if t := tp.Timeout(); t > 0 {
+			return t
+		}
+	}
+	return d.timeout
 }
 
 // NotifyPending converts a Broker pending Access Request event into a
@@ -119,7 +138,7 @@ func (d *Dispatcher) invokeOne(parentCtx context.Context, target Notifier, req P
 		}
 	}()
 
-	notifyCtx, cancel := context.WithTimeout(parentCtx, d.timeout)
+	notifyCtx, cancel := context.WithTimeout(parentCtx, d.effectiveTimeout(target))
 	defer cancel()
 
 	if err := target.Notify(notifyCtx, req); err != nil {

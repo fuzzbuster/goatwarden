@@ -31,6 +31,7 @@ type TelegramNotifier struct {
 	botToken string
 	chatIDs  []string
 	endpoint string
+	timeout  time.Duration
 	client   *resty.Client
 }
 
@@ -78,6 +79,7 @@ func NewTelegramNotifier(opts TelegramOptions) (*TelegramNotifier, error) {
 		botToken: token,
 		chatIDs:  chatIDs,
 		endpoint: fmt.Sprintf("%s/bot%s/sendMessage", baseURL, token),
+		timeout:  opts.Timeout,
 		client:   newRestyClient(opts.HTTPClient, opts.Timeout),
 	}, nil
 }
@@ -85,6 +87,11 @@ func NewTelegramNotifier(opts TelegramOptions) (*TelegramNotifier, error) {
 // Name returns the configured Notifier name for structured logging.
 func (t *TelegramNotifier) Name() string {
 	return t.name
+}
+
+// Timeout returns the per-Notifier delivery timeout, or 0 when using the Dispatcher default.
+func (t *TelegramNotifier) Timeout() time.Duration {
+	return t.timeout
 }
 
 // Notify sends the pending Access Request summary and Web approval URL to all configured chat IDs.
