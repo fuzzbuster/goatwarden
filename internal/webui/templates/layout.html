@@ -1,0 +1,36 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"409","swap":true},{"code":"[45]..","swap":false,"error":true}]}'>
+  {{- if .CSRFToken}}
+  <meta name="csrf-token" content="{{.CSRFToken}}">
+  {{- end}}
+  <title>{{.PageTitle}} — Goatwarden Broker</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/htmx.min.js" defer></script>
+</head>
+<body{{if .CSRFToken}} hx-headers='{"X-CSRF-Token":"{{.CSRFToken}}"}'{{end}}>
+  {{- if .ApproverID}}
+  <header class="topbar">
+    <a class="brand" href="/approvals">Goatwarden Broker</a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="/approvals"{{if eq .ActiveNav "approvals"}} class="active"{{end}}>Approvals</a>
+      <a href="/audit"{{if eq .ActiveNav "audit"}} class="active"{{end}}>Audit Events</a>
+    </nav>
+    <div class="approver-meta">
+      <span>Approver: <strong>{{.ApproverID}}</strong></span>
+      <form method="POST" action="/logout" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <button type="submit" class="btn btn-sm">Sign Out</button>
+      </form>
+    </div>
+  </header>
+  {{- end}}
+  <main class="{{if .ApproverID}}container{{else}}container-narrow{{end}}">
+    {{template "content" .}}
+  </main>
+</body>
+</html>
+{{end}}

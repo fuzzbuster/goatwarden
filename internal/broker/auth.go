@@ -45,18 +45,45 @@ func (b *Broker) AuthenticateApprover(token string) (string, bool) {
 	return matchedID, true
 }
 
+// ApproverSessionAuthenticator validates an Approver Web session cookie (and
+// CSRF token for state-changing HTTP methods) on Admin REST endpoints.
+// If err is non-nil, the request is rejected with 403 Forbidden.
+type ApproverSessionAuthenticator func(c echo.Context) (approverID string, ok bool, err error)
+
+// SetApproverSessionAuth registers an optional session authenticator used by
+// Approver/Admin REST endpoints when no Authorization Bearer header is supplied.
+func (b *Broker) SetApproverSessionAuth(fn ApproverSessionAuthenticator) {
+	b.sessionAuth = fn
+}
+
 func (b *Broker) requireApprover(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		token, ok := extractBearerToken(c.Request().Header.Get("Authorization"))
-		if !ok {
-			return writeError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+		authHeader := c.Request().Header.Get("Authorization")
+		if authHeader != "" {
+			token, ok := extractBearerToken(authHeader)
+			if !ok {
+				return writeError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+			}
+			matchedID, ok := b.AuthenticateApprover(token)
+			if !ok {
+				return writeError(c, http.StatusUnauthorized, "unauthorized", "invalid approver token")
+			}
+			c.Set(ctxKeyApproverID, matchedID)
+			return next(c)
 		}
-		matchedID, ok := b.AuthenticateApprover(token)
-		if !ok {
-			return writeError(c, http.StatusUnauthorized, "unauthorized", "invalid approver token")
+
+		if b.sessionAuth != nil {
+			matchedID, ok, err := b.sessionAuth(c)
+			if err != nil {
+				return writeError(c, http.StatusForbidden, "forbidden", err.Error())
+			}
+			if ok {
+				c.Set(ctxKeyApproverID, matchedID)
+				return next(c)
+			}
 		}
-		c.Set(ctxKeyApproverID, matchedID)
-		return next(c)
+
+		return writeError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
 	}
 }
 

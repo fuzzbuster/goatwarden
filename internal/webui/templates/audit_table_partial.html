@@ -1,0 +1,99 @@
+{{define "audit_table_partial"}}
+<div id="audit-results">
+  {{- if .FilterError}}
+  <div class="alert alert-error" role="alert">{{.FilterError}}</div>
+  {{- end}}
+
+  <section class="card">
+    <div class="page-header" style="margin-bottom:0.75rem;">
+      <span class="muted">
+        {{- if gt .Total 0}}
+        Showing {{.ShowingStart}}–{{.ShowingEnd}} of {{.Total}} Audit Events
+        {{- else}}
+        0 Audit Events matched
+        {{- end}}
+      </span>
+    </div>
+
+    {{- if eq (len .Events) 0}}
+    <div class="empty-state">
+      <p>No Audit Events found for the selected filters.</p>
+    </div>
+    {{- else}}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Timestamp (UTC)</th>
+            <th>Event</th>
+            <th>Actor</th>
+            <th>Secret References</th>
+            <th>Command / Action</th>
+            <th>Outcome / Reason</th>
+            <th>Client IP</th>
+            <th>Request</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{- range .Events}}
+          <tr>
+            <td class="mono">{{.CreatedAt.UTC.Format "2006-01-02 15:04:05"}}</td>
+            <td><span class="badge {{.EventBadgeClass}}">{{.EventType}}</span></td>
+            <td class="mono">{{.ActorDisplay}}</td>
+            <td>
+              {{- if .SecretRefs}}
+              <ul class="pill-list">
+                {{- range .SecretRefs}}
+                <li class="pill">{{.}}</li>
+                {{- end}}
+              </ul>
+              {{- else}}
+              <span class="muted">—</span>
+              {{- end}}
+            </td>
+            <td class="mono">{{if .CommandText}}{{.CommandText}}{{else}}<span class="muted">—</span>{{end}}</td>
+            <td>
+              {{- if .OutcomeSummary}}<div>{{.OutcomeSummary}}</div>{{end}}
+              {{- if .ReasonText}}<div class="muted">{{.ReasonText}}</div>{{end}}
+              {{- if and (not .OutcomeSummary) (not .ReasonText)}}<span class="muted">—</span>{{end}}
+            </td>
+            <td class="mono">{{if .ClientIPText}}{{.ClientIPText}}{{else}}<span class="muted">—</span>{{end}}</td>
+            <td class="mono">
+              {{- if .RequestIDText}}
+              <a href="/approvals/{{.RequestIDText}}">{{.RequestIDText}}</a>
+              {{- else}}
+              <span class="muted">—</span>
+              {{- end}}
+            </td>
+          </tr>
+          {{- end}}
+        </tbody>
+      </table>
+    </div>
+    {{- end}}
+
+    <div class="pagination">
+      <div>
+        {{- if .HasPrev}}
+        <a class="btn btn-sm"
+           href="{{.PrevURL}}"
+           hx-get="{{.PrevURL}}"
+           hx-target="#audit-results"
+           hx-swap="outerHTML"
+           hx-push-url="true">&larr; Previous</a>
+        {{- end}}
+      </div>
+      <div>
+        {{- if .HasNext}}
+        <a class="btn btn-sm"
+           href="{{.NextURL}}"
+           hx-get="{{.NextURL}}"
+           hx-target="#audit-results"
+           hx-swap="outerHTML"
+           hx-push-url="true">Next &rarr;</a>
+        {{- end}}
+      </div>
+    </div>
+  </section>
+</div>
+{{end}}

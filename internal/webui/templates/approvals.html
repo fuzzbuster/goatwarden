@@ -1,0 +1,19 @@
+{{define "content"}}
+<div class="page-header">
+  <div>
+    <h1>Access Requests</h1>
+    <p class="muted" style="margin:0.2rem 0 0;">Live queue refreshes automatically every 3 seconds.</p>
+  </div>
+</div>
+
+<nav class="tabs" aria-label="Status filter">
+  <a class="tab{{if eq .Status "pending"}} active{{end}}" href="/approvals?status=pending">Pending</a>
+  <a class="tab{{if eq .Status "approved"}} active{{end}}" href="/approvals?status=approved">Approved</a>
+  <a class="tab{{if eq .Status "denied"}} active{{end}}" href="/approvals?status=denied">Denied</a>
+  <a class="tab{{if eq .Status "expired"}} active{{end}}" href="/approvals?status=expired">Expired</a>
+  <a class="tab{{if eq .Status "consumed"}} active{{end}}" href="/approvals?status=consumed">Consumed</a>
+  <a class="tab{{if eq .Status "all"}} active{{end}}" href="/approvals?status=all">All</a>
+</nav>
+
+{{template "approvals_list_partial" .}}
+{{end}}

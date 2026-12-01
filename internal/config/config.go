@@ -17,9 +17,25 @@ type Config struct {
 	Server    ServerConfig     `yaml:"server"`
 	Database  DatabaseConfig   `yaml:"database"`
 	Log       LogConfig        `yaml:"log"`
+	Web       WebConfig        `yaml:"web"`
 	Approvers []ApproverConfig `yaml:"approvers"`
 	Provider  ProviderConfig   `yaml:"provider"`
 	Policy    PolicyConfig     `yaml:"policy"`
+}
+
+type WebConfig struct {
+	SessionSecret string        `yaml:"session_secret"`
+	CookieSecure  *bool         `yaml:"cookie_secure"`
+	SessionTTL    time.Duration `yaml:"session_ttl"`
+}
+
+// IsCookieSecure reports whether Web session cookies should include the Secure attribute.
+// Defaults to true when omitted from YAML config.
+func (w WebConfig) IsCookieSecure() bool {
+	if w.CookieSecure == nil {
+		return true
+	}
+	return *w.CookieSecure
 }
 
 type ServerConfig struct {
@@ -119,6 +135,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Log.Level == "" {
 		c.Log.Level = "info"
 	}
+	if c.Web.SessionTTL == 0 {
+		c.Web.SessionTTL = 12 * time.Hour
+	}
 	if c.Provider.Type == "" {
 		c.Provider.Type = "memory"
 	} else {
@@ -179,6 +198,9 @@ func (c *Config) Validate() error {
 	if c.Server.RequestDefaultTTL > c.Server.RequestMaxTTL {
 		return fmt.Errorf("server.request_default_ttl (%s) exceeds server.request_max_ttl (%s)",
 			c.Server.RequestDefaultTTL, c.Server.RequestMaxTTL)
+	}
+	if c.Web.SessionTTL < 0 {
+		return fmt.Errorf("web.session_ttl (%s) must be positive", c.Web.SessionTTL)
 	}
 	seenApprovers := make(map[string]struct{}, len(c.Approvers))
 	for i, a := range c.Approvers {

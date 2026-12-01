@@ -1,0 +1,52 @@
+{{define "content"}}
+<div class="page-header">
+  <div>
+    <h1>Audit Events</h1>
+    <p class="muted" style="margin:0.2rem 0 0;">Immutable Broker lifecycle trail. Plaintext secret values are never stored or displayed.</p>
+  </div>
+</div>
+
+<section class="card">
+  <form method="GET"
+        action="/audit"
+        hx-get="/audit"
+        hx-target="#audit-results"
+        hx-swap="outerHTML"
+        hx-push-url="true"
+        class="filter-grid">
+    <div>
+      <label for="filter-agent">Agent (Name or ID)</label>
+      <input id="filter-agent" name="agent" type="text" value="{{.Filter.Agent}}" placeholder="e.g. billing-agent">
+    </div>
+    <div>
+      <label for="filter-secret-ref">Secret Reference / Glob</label>
+      <input id="filter-secret-ref" name="secret_ref" type="text" value="{{.Filter.SecretRef}}" placeholder="e.g. prod/*">
+    </div>
+    <div>
+      <label for="filter-event-type">Event Type</label>
+      <select id="filter-event-type" name="event_type">
+        <option value="">All Event Types</option>
+        {{- $sel := .Filter.EventType}}
+        {{- range .EventTypes}}
+        <option value="{{.}}"{{if eq $sel .}} selected{{end}}>{{.}}</option>
+        {{- end}}
+      </select>
+    </div>
+    <div>
+      <label for="filter-from">From (UTC)</label>
+      <input id="filter-from" name="from" type="text" value="{{.Filter.From}}" placeholder="RFC3339 or YYYY-MM-DDTHH:MM">
+    </div>
+    <div>
+      <label for="filter-to">To (UTC)</label>
+      <input id="filter-to" name="to" type="text" value="{{.Filter.To}}" placeholder="RFC3339 or YYYY-MM-DDTHH:MM">
+    </div>
+    <input type="hidden" name="limit" value="{{.Filter.Limit}}">
+    <div style="display:flex;gap:0.5rem;">
+      <button type="submit" class="btn btn-primary">Filter</button>
+      <a class="btn" href="/audit">Reset</a>
+    </div>
+  </form>
+</section>
+
+{{template "audit_table_partial" .}}
+{{end}}
