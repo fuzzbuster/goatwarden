@@ -49,8 +49,6 @@ Open an idle agent pane (e.g. Codex in `/tmp`) inside Herdr, inspect its pane ID
 ./e2e/run.sh --keep
 ```
 
-Tear down later with:
+Each run uses a new Compose project and private `e2e/.tmp/run.*` directory; it does not reset earlier runs. With `--keep`, follow the printed commands to stop the webhook and tear down that exact Compose project, then remove its run directory (it contains test credentials).
 
-```sh
-docker compose -f e2e/docker-compose.yml --profile broker down -v
-```
+To run multiple stacks at the same time, set distinct `E2E_INFISICAL_PORT`, `E2E_BROKER_PORT`, and `E2E_WEBHOOK_PORT` values. The defaults are `18080`, `18081`, and `18082`.

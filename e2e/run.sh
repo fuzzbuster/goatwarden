@@ -3,7 +3,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-TMP_DIR="${SCRIPT_DIR}/.tmp"
 
 export E2E_INFISICAL_PORT="${E2E_INFISICAL_PORT:-18080}"
 export E2E_BROKER_PORT="${E2E_BROKER_PORT:-18081}"
@@ -12,9 +11,6 @@ export E2E_INFISICAL_URL="http://127.0.0.1:${E2E_INFISICAL_PORT}"
 export E2E_BROKER_URL="http://127.0.0.1:${E2E_BROKER_PORT}"
 export E2E_APPROVER_TOKEN="${E2E_APPROVER_TOKEN:-e2e-approver-token-0123456789abcdef}"
 export E2E_WEBHOOK_SECRET="${E2E_WEBHOOK_SECRET:-e2e-webhook-hmac-secret-0123456789}"
-export E2E_TMP_DIR="${TMP_DIR}"
-export E2E_WEBHOOK_LOG="${TMP_DIR}/webhooks.jsonl"
-export E2E_GOATWARDEN_BIN="${TMP_DIR}/goatwarden"
 
 KEEP_STACK=0
 HERDR_PANE=""
@@ -57,6 +53,14 @@ for cmd in docker go python3 curl; do
   fi
 done
 
+mkdir -p "${SCRIPT_DIR}/.tmp"
+TMP_DIR="$(mktemp -d "${SCRIPT_DIR}/.tmp/run.XXXXXXXX")"
+RUN_ID="${TMP_DIR##*.}"
+export COMPOSE_PROJECT_NAME="goatwarden-e2e-$(printf '%s' "$RUN_ID" | tr '[:upper:]' '[:lower:]')"
+export E2E_TMP_DIR="${TMP_DIR}"
+export E2E_WEBHOOK_LOG="${TMP_DIR}/webhooks.jsonl"
+export E2E_GOATWARDEN_BIN="${TMP_DIR}/goatwarden"
+
 WEBHOOK_PID=""
 cleanup() {
   local exit_code=$?
@@ -70,18 +74,23 @@ cleanup() {
   else
     echo ""
     echo "[e2e] --keep specified: stack remains running:"
-    echo "  Goatwarden Web UI: ${E2E_BROKER_URL}/login (Approver token: ${E2E_APPROVER_TOKEN})"
-    echo "  Infisical OSS UI:  ${E2E_INFISICAL_URL} (admin@goatwarden.e2e.local / E2eStrongPassword!2026)"
-    echo "  Tear down later:   docker compose -f e2e/docker-compose.yml --profile broker down -v"
+    echo "  Goatwarden Web UI: ${E2E_BROKER_URL}/login"
+    echo "  Infisical OSS UI:  ${E2E_INFISICAL_URL}"
+    if [[ -n "$WEBHOOK_PID" ]]; then
+      printf '  Stop webhook:      kill %q\n' "$WEBHOOK_PID"
+    fi
+    printf '  Tear down later:   E2E_TMP_DIR=%q docker compose -p %q -f %q --profile broker down -v\n' \
+      "$E2E_TMP_DIR" "$COMPOSE_PROJECT_NAME" "${SCRIPT_DIR}/docker-compose.yml"
+    printf '  Run directory:     %s (contains test credentials; remove it after teardown)\n' "$E2E_TMP_DIR"
   fi
   exit "$exit_code"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-echo "[e2e] Resetting any previous goatwarden-e2e stack..."
-docker compose -f "${SCRIPT_DIR}/docker-compose.yml" --profile broker down -v --remove-orphans >/dev/null 2>&1 || true
-rm -rf "${TMP_DIR}"
-mkdir -p "${TMP_DIR}/data"
+echo "[e2e] Using isolated Compose project ${COMPOSE_PROJECT_NAME}"
+mkdir "${TMP_DIR}/data"
 chmod 777 "${TMP_DIR}/data"
 
 echo "[e2e] Building local goatwarden CLI binary..."
