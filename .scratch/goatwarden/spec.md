@@ -1,6 +1,6 @@
 # Goatwarden — Approval-Gated Secret Broker & Execution CLI
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
