@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bmatcuk/doublestar"
+	"github.com/bmatcuk/doublestar/v4"
 )
 
 const (
@@ -81,8 +81,8 @@ func compileRule(idx int, r Rule) (compiledRule, error) {
 		if pat == "" {
 			return compiledRule{}, fmt.Errorf("%s: secret_refs pattern must not be empty", label)
 		}
-		if err := validateGlobPattern(pat); err != nil {
-			return compiledRule{}, fmt.Errorf("%s: invalid secret_refs glob pattern %q: %w", label, pat, err)
+		if !doublestar.ValidatePattern(pat) {
+			return compiledRule{}, fmt.Errorf("%s: invalid secret_refs glob pattern %q", label, pat)
 		}
 		secretRefs = append(secretRefs, pat)
 	}
@@ -122,18 +122,6 @@ func compileRule(idx int, r Rule) (compiledRule, error) {
 		commandRegex: cmdRe,
 		effect:       effect,
 	}, nil
-}
-
-func validateGlobPattern(pattern string) error {
-	if _, err := doublestar.Match(pattern, ""); err != nil {
-		return err
-	}
-	for _, seg := range strings.Split(pattern, "/") {
-		if _, err := doublestar.Match(seg, "a"); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func trimNonEmpty(items []string) []string {
@@ -281,8 +269,7 @@ func (r *compiledRule) matchesAgent(agent AgentContext) bool {
 
 func (r *compiledRule) matchesSecretRef(secretRef string) bool {
 	for _, pat := range r.secretRefs {
-		matched, err := doublestar.Match(pat, secretRef)
-		if err == nil && matched {
+		if doublestar.MatchUnvalidated(pat, secretRef) {
 			return true
 		}
 	}

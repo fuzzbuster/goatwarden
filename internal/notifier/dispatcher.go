@@ -104,22 +104,10 @@ func (d *Dispatcher) NotifyPending(ctx context.Context, event broker.PendingRequ
 		CreatedAt:   event.CreatedAt,
 	}
 
-	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		errs []error
-	)
-
-	for _, n := range d.notifiers {
-		wg.Add(1)
-		go func(target Notifier) {
-			defer wg.Done()
-			if err := d.invokeOne(ctx, target, req); err != nil {
-				mu.Lock()
-				errs = append(errs, err)
-				mu.Unlock()
-			}
-		}(n)
+	var wg sync.WaitGroup
+	errs := make([]error, len(d.notifiers))
+	for i, n := range d.notifiers {
+		wg.Go(func() { errs[i] = d.invokeOne(ctx, n, req) })
 	}
 
 	wg.Wait()
