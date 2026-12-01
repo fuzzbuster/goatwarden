@@ -44,6 +44,10 @@ func (b *Broker) handleRedeemRequest(c echo.Context) error {
 		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to load access request")
 	}
 
+	if ar.Status == accessrequest.StatusPending && !ar.ExpiresAt.After(now) {
+		_, _ = b.expireRequestIfDue(ctx, ar.ID, now)
+	}
+
 	if ar.Status != accessrequest.StatusApproved {
 		return writeError(c, http.StatusConflict, "grant_not_redeemable", "access request is not in approved state")
 	}
@@ -98,7 +102,7 @@ func (b *Broker) handleRedeemRequest(c echo.Context) error {
 	finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
-	if err := b.finalizeRedemption(finalizeCtx, ar, g, ag.ID, clientIP, now); err != nil {
+	if err := b.finalizeRedemption(finalizeCtx, ar, g, ag, clientIP, now); err != nil {
 		b.releaseReservedGrantUse(ctx, g.ID, g.MaxUses)
 		b.logger.Error("finalize grant redemption failed", "request_id", ar.ID, "grant_id", g.ID, "error", err)
 		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to finalize grant redemption")
@@ -162,7 +166,7 @@ func (b *Broker) finalizeRedemption(
 	ctx context.Context,
 	ar *ent.AccessRequest,
 	g *ent.Grant,
-	agentID string,
+	ag *ent.Agent,
 	clientIP string,
 	now time.Time,
 ) error {
@@ -192,14 +196,18 @@ func (b *Broker) finalizeRedemption(
 	if err := createAuditEvent(ctx, tx.AuditEvent, auditRecord{
 		EventType:       AuditEventGrantRedeemed,
 		ActorType:       auditevent.ActorTypeAgent,
-		ActorID:         agentID,
+		ActorID:         ag.ID,
 		RequestID:       &ar.ID,
 		GrantID:         &g.ID,
 		SecretRefs:      g.ScopeSecretRefs,
 		CommandOrAction: &cmdOrAction,
 		Reason:          ar.Reason,
 		ClientIP:        &clientIP,
-		CreatedAt:       now,
+		Metadata: map[string]any{
+			"agent_id":   ag.ID,
+			"agent_name": ag.Name,
+		},
+		CreatedAt: now,
 	}); err != nil {
 		return err
 	}

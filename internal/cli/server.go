@@ -81,6 +81,8 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 		return err
 	}
 
+	b.StartExpiryLoop(ctx, time.Second)
+
 	httpServer := &http.Server{
 		Addr:              cfg.Server.ListenAddr,
 		Handler:           b.Handler(),
