@@ -3,11 +3,15 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -348,6 +352,63 @@ func TestHelperProcess(t *testing.T) {
 		}
 		_ = json.NewEncoder(os.Stdout).Encode(out)
 		os.Exit(0)
+	case "dump-env-sha256":
+		out := make(map[string]string, len(args)-2)
+		for _, k := range args[2:] {
+			if v, ok := os.LookupEnv(k); ok {
+				sum := sha256.Sum256([]byte(v))
+				out[k] = hex.EncodeToString(sum[:])
+			}
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(out)
+		os.Exit(0)
+	case "leak-variants":
+		code := 0
+		if len(args) >= 3 {
+			code, _ = strconv.Atoi(args[2])
+		}
+		complexVal := os.Getenv("COMPLEX_SECRET")
+		shortVal := os.Getenv("SHORT_SECRET")
+		exactSix := os.Getenv("EXACT_SIX")
+		line := fmt.Sprintf(
+			"begin raw=%s q=%s p=%s b64std=%s b64rawstd=%s b64url=%s b64rawurl=%s short=%s shortb64=%s six=%s end\n",
+			complexVal,
+			url.QueryEscape(complexVal),
+			url.PathEscape(complexVal),
+			base64.StdEncoding.EncodeToString([]byte(complexVal)),
+			base64.RawStdEncoding.EncodeToString([]byte(complexVal)),
+			base64.URLEncoding.EncodeToString([]byte(complexVal)),
+			base64.RawURLEncoding.EncodeToString([]byte(complexVal)),
+			shortVal,
+			base64.StdEncoding.EncodeToString([]byte(shortVal)),
+			exactSix,
+		)
+		_, _ = os.Stdout.WriteString("STDOUT:" + line)
+		_, _ = os.Stderr.WriteString("STDERR:" + line)
+		os.Exit(code)
+	case "leak-chunked":
+		secretVal := os.Getenv("STRIPE_API_KEY")
+		b64Val := base64.StdEncoding.EncodeToString([]byte(secretVal))
+		writeSlowChunks := func(f *os.File, payload string) {
+			for i := 0; i < len(payload); i += 3 {
+				end := i + 3
+				if end > len(payload) {
+					end = len(payload)
+				}
+				_, _ = f.Write([]byte(payload[i:end]))
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+		// 1. Small multi-syscall writes splitting raw and base64 secrets across OS pipe reads.
+		writeSlowChunks(os.Stdout, "chunk-out:"+secretVal+":"+b64Val+":")
+		writeSlowChunks(os.Stderr, "chunk-err:"+secretVal+":"+b64Val+":")
+		// 2. Large (>32KiB) write with secret straddling 32KiB boundary, plus partial prefix tail at EOF on stdout
+		//    and exact secret ending at EOF on stderr.
+		pad := strings.Repeat("A", 32*1024-10)
+		partialPrefix := secretVal[:7]
+		_, _ = os.Stdout.WriteString(pad + secretVal + ":tail=" + partialPrefix)
+		_, _ = os.Stderr.WriteString(pad + secretVal + ":eof=" + secretVal)
+		os.Exit(0)
 	case "exit":
 		code := 0
 		if len(args) >= 3 {
@@ -410,7 +471,7 @@ func TestCLIRunAutoApproveThreeLayerMappingAndCompletionAudit(t *testing.T) {
 		"--",
 	}
 	args = append(args, helperCommand(
-		"dump-env",
+		"dump-env-sha256",
 		"REDIS_URL",
 		"CUSTOM_DB_PASS",
 		"TEMPLATE_API_KEY",
@@ -429,9 +490,9 @@ func TestCLIRunAutoApproveThreeLayerMappingAndCompletionAudit(t *testing.T) {
 		t.Fatalf("ExitCode = %d, want 0", cli.ExitCode(err))
 	}
 
-	var gotEnv map[string]string
-	if err := json.Unmarshal([]byte(stdout), &gotEnv); err != nil {
-		t.Fatalf("parse child dump-env stdout: %v\nraw=%q", err, stdout)
+	var gotEnvHashes map[string]string
+	if err := json.Unmarshal([]byte(stdout), &gotEnvHashes); err != nil {
+		t.Fatalf("parse child dump-env-sha256 stdout: %v\nraw=%q", err, stdout)
 	}
 
 	wantEnv := map[string]string{
@@ -444,11 +505,11 @@ func TestCLIRunAutoApproveThreeLayerMappingAndCompletionAudit(t *testing.T) {
 		"OVERRIDE_ME":      "redis://dev-secret-value-999",
 	}
 	for k, want := range wantEnv {
-		if gotEnv[k] != want {
-			t.Errorf("child env[%q] = %q, want %q", k, gotEnv[k], want)
+		if gotEnvHashes[k] != sha256Hex(want) {
+			t.Errorf("child env[%q] sha256 = %q, want %q (for %q)", k, gotEnvHashes[k], sha256Hex(want), want)
 		}
 	}
-	if _, leaked := gotEnv["GOATWARDEN_TOKEN"]; leaked {
+	if _, leaked := gotEnvHashes["GOATWARDEN_TOKEN"]; leaked {
 		t.Errorf("child process unexpectedly inherited GOATWARDEN_TOKEN")
 	}
 
@@ -632,7 +693,7 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		}
 		resCh := make(chan cliResult, 1)
 		args := []string{"run", "-s", "prod/STRIPE_API_KEY", "-r", "charge invoice", "--"}
-		args = append(args, helperCommand("dump-env", "STRIPE_API_KEY")...)
+		args = append(args, helperCommand("dump-env-sha256", "STRIPE_API_KEY")...)
 		go func() {
 			stdout, stderr, err := runCLI(runCtx, args...)
 			resCh <- cliResult{stdout: stdout, stderr: stderr, err: err}
@@ -648,7 +709,7 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		if len(pending.SecretRefs) != 1 || pending.SecretRefs[0] != "prod/STRIPE_API_KEY" {
 			t.Fatalf("pending.SecretRefs = %v, want [prod/STRIPE_API_KEY]", pending.SecretRefs)
 		}
-		if len(pending.Command) < 4 || pending.Command[2] != "gw-helper" || pending.Command[3] != "dump-env" {
+		if len(pending.Command) < 4 || pending.Command[2] != "gw-helper" || pending.Command[3] != "dump-env-sha256" {
 			t.Fatalf("pending.Command = %v, want exact helper argv", pending.Command)
 		}
 
@@ -678,12 +739,12 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 			t.Errorf("stderr missing concise approval status:\n%s", res.stderr)
 		}
 
-		var gotEnv map[string]string
-		if err := json.Unmarshal([]byte(res.stdout), &gotEnv); err != nil {
+		var gotEnvHashes map[string]string
+		if err := json.Unmarshal([]byte(res.stdout), &gotEnvHashes); err != nil {
 			t.Fatalf("parse child stdout: %v (raw=%q)", err, res.stdout)
 		}
-		if gotEnv["STRIPE_API_KEY"] != "sk_live_super_secret_stripe_key" {
-			t.Fatalf("STRIPE_API_KEY = %q, want sk_live_super_secret_stripe_key", gotEnv["STRIPE_API_KEY"])
+		if gotEnvHashes["STRIPE_API_KEY"] != sha256Hex("sk_live_super_secret_stripe_key") {
+			t.Fatalf("STRIPE_API_KEY sha256 = %q, want %q", gotEnvHashes["STRIPE_API_KEY"], sha256Hex("sk_live_super_secret_stripe_key"))
 		}
 
 		mu.Lock()
@@ -734,7 +795,7 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		}
 		resCh := make(chan cliResult, 1)
 		args := []string{"run", "-s", "prod/MAIN_DB_PASS", "--"}
-		args = append(args, helperCommand("dump-env", "MAIN_DB_PASS")...)
+		args = append(args, helperCommand("dump-env-sha256", "MAIN_DB_PASS")...)
 		go func() {
 			stdout, stderr, err := runCLI(runCtx, args...)
 			resCh <- cliResult{stdout: stdout, stderr: stderr, err: err}
@@ -754,8 +815,8 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		if res.err != nil {
 			t.Fatalf("goatwarden run failed after multi-poll approval: %v (stderr=%q)", res.err, res.stderr)
 		}
-		if !strings.Contains(res.stdout, "pg_prod_super_secret_password") {
-			t.Fatalf("stdout missing injected MAIN_DB_PASS: %q", res.stdout)
+		if !strings.Contains(res.stdout, sha256Hex("pg_prod_super_secret_password")) {
+			t.Fatalf("stdout missing injected MAIN_DB_PASS sha256: %q", res.stdout)
 		}
 	})
 
@@ -993,4 +1054,145 @@ func errorsAsExitError(err error, target **exec.ExitError) bool {
 		return true
 	}
 	return false
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestCLIRunStreamingOutputScrubbing(t *testing.T) {
+	t.Run("scrubs raw URL-encoded and Base64 variants on stdout and stderr while honoring min length 6 and exit code", func(t *testing.T) {
+		const (
+			complexSecret = "a?>b>? c=1"
+			shortSecret   = "12345"
+			exactSix      = "abc123"
+		)
+		env := newCLITestEnv(t, testBrokerOpts{
+			secrets: map[string]map[string]string{
+				"dev": {
+					"COMPLEX_SECRET": complexSecret,
+					"SHORT_SECRET":   shortSecret,
+					"EXACT_SIX":      exactSix,
+				},
+			},
+			namespaces: []string{"dev"},
+		})
+		t.Setenv("GOATWARDEN_URL", env.server.URL)
+		t.Setenv("GOATWARDEN_TOKEN", env.agentKey)
+
+		args := []string{
+			"run",
+			"-s", "dev/COMPLEX_SECRET",
+			"-s", "dev/SHORT_SECRET",
+			"-s", "dev/EXACT_SIX",
+			"--",
+		}
+		args = append(args, helperCommand("leak-variants", "23")...)
+
+		stdout, stderr, err := runCLI(context.Background(), args...)
+		if cli.ExitCode(err) != 23 {
+			t.Fatalf("ExitCode = %d, want 23 (err=%v, stderr=%q)", cli.ExitCode(err), err, stderr)
+		}
+
+		wantLine := "begin raw=[REDACTED] q=[REDACTED] p=[REDACTED] b64std=[REDACTED] b64rawstd=[REDACTED] b64url=[REDACTED] b64rawurl=[REDACTED] short=12345 shortb64=MTIzNDU= six=[REDACTED] end\n"
+		if stdout != "STDOUT:"+wantLine {
+			t.Errorf("stdout mismatch:\ngot  %q\nwant %q", stdout, "STDOUT:"+wantLine)
+		}
+		if stderr != "STDERR:"+wantLine {
+			t.Errorf("stderr mismatch:\ngot  %q\nwant %q", stderr, "STDERR:"+wantLine)
+		}
+
+		// Double-check zero encoded or raw variants of eligible secrets leaked into either stream.
+		forbidden := []string{
+			complexSecret,
+			"a%3F%3Eb%3E%3F+c%3D1",
+			"a%3F%3Eb%3E%3F%20c=1",
+			"YT8+Yj4/IGM9MQ==",
+			"YT8+Yj4/IGM9MQ",
+			"YT8-Yj4_IGM9MQ==",
+			"YT8-Yj4_IGM9MQ",
+			exactSix,
+		}
+		for _, f := range forbidden {
+			if strings.Contains(stdout, f) || strings.Contains(stderr, f) {
+				t.Errorf("secret variant %q leaked in output\nstdout=%q\nstderr=%q", f, stdout, stderr)
+			}
+		}
+
+		events, _ := env.queryAudit("command.completed")
+		if len(events) != 1 || events[0].ExitCode == nil || *events[0].ExitCode != 23 {
+			t.Fatalf("expected command.completed with exit_code=23, got %+v", events)
+		}
+	})
+
+	t.Run("scrubs secrets split across OS pipe read chunks and 32KiB boundaries with clean EOF tail flush", func(t *testing.T) {
+		const secretVal = "sk_live_super_secret_stripe_key"
+		env := newCLITestEnv(t, testBrokerOpts{
+			secrets: map[string]map[string]string{
+				"dev": {
+					"STRIPE_API_KEY": secretVal,
+				},
+			},
+			namespaces: []string{"dev"},
+		})
+		t.Setenv("GOATWARDEN_URL", env.server.URL)
+		t.Setenv("GOATWARDEN_TOKEN", env.agentKey)
+
+		args := []string{"run", "-s", "dev/STRIPE_API_KEY", "--"}
+		args = append(args, helperCommand("leak-chunked")...)
+
+		stdout, stderr, err := runCLI(context.Background(), args...)
+		if err != nil {
+			t.Fatalf("goatwarden run failed: %v (stderr=%q)", err, stderr)
+		}
+		if cli.ExitCode(err) != 0 {
+			t.Fatalf("ExitCode = %d, want 0", cli.ExitCode(err))
+		}
+
+		pad := strings.Repeat("A", 32*1024-10)
+		wantStdout := "chunk-out:[REDACTED]:[REDACTED]:" + pad + "[REDACTED]:tail=" + secretVal[:7]
+		wantStderr := "chunk-err:[REDACTED]:[REDACTED]:" + pad + "[REDACTED]:eof=[REDACTED]"
+		if stdout != wantStdout {
+			t.Errorf("stdout mismatch: len(got)=%d len(want)=%d\ngot prefix=%q suffix=%q",
+				len(stdout), len(wantStdout), stdout[:min(60, len(stdout))], stdout[max(0, len(stdout)-60):])
+		}
+		if stderr != wantStderr {
+			t.Errorf("stderr mismatch: len(got)=%d len(want)=%d\ngot prefix=%q suffix=%q",
+				len(stderr), len(wantStderr), stderr[:min(60, len(stderr))], stderr[max(0, len(stderr)-60):])
+		}
+		if strings.Contains(stdout, secretVal) || strings.Contains(stderr, secretVal) {
+			t.Errorf("raw secret leaked across chunk boundaries")
+		}
+	})
+
+	t.Run("dump-env child printing secret and non-secret env vars redacts only secrets", func(t *testing.T) {
+		env := newCLITestEnv(t, testBrokerOpts{})
+		t.Setenv("GOATWARDEN_URL", env.server.URL)
+		t.Setenv("GOATWARDEN_TOKEN", env.agentKey)
+
+		envFilePath := filepath.Join(t.TempDir(), ".env.gw")
+		if err := os.WriteFile(envFilePath, []byte("PLAIN_CFG=visible-value\n"), 0o600); err != nil {
+			t.Fatalf("write env template: %v", err)
+		}
+
+		args := []string{"run", "-s", "dev/REDIS_URL", "--env-file", envFilePath, "--"}
+		args = append(args, helperCommand("dump-env", "REDIS_URL", "PLAIN_CFG")...)
+
+		stdout, stderr, err := runCLI(context.Background(), args...)
+		if err != nil {
+			t.Fatalf("goatwarden run failed: %v (stderr=%q)", err, stderr)
+		}
+
+		var got map[string]string
+		if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+			t.Fatalf("unmarshal stdout: %v\nraw=%q", err, stdout)
+		}
+		if got["REDIS_URL"] != "[REDACTED]" {
+			t.Errorf("REDIS_URL stdout = %q, want [REDACTED]", got["REDIS_URL"])
+		}
+		if got["PLAIN_CFG"] != "visible-value" {
+			t.Errorf("PLAIN_CFG stdout = %q, want visible-value", got["PLAIN_CFG"])
+		}
+	})
 }

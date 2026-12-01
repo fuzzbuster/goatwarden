@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/scrub"
 	"github.com/spf13/cobra"
 )
 
@@ -131,6 +132,7 @@ func executeRun(cmd *cobra.Command, args []string, opts *runOptions) error {
 	clear(redeemed)
 
 	exitCode, durationMS, startErr := runChildProcess(ctx, commandArgv, childEnv, stdin, stdout, stderr, secretValues)
+	clear(secretValues)
 
 	// Best-effort completion report (never overrides child exit code).
 	completeCtx, cancelComplete := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -302,14 +304,8 @@ func copyChildStream(dst io.Writer, src io.Reader, secretValues []string) error 
 	return closeErr
 }
 
-type nopWriteCloser struct {
-	io.Writer
-}
-
-func (nopWriteCloser) Close() error { return nil }
-
 // wrapChildOutputWriter wraps child stdout/stderr before streaming bytes to the output destination.
 // Streaming output scrubbing integrates at this seam.
-func wrapChildOutputWriter(dst io.Writer, _ []string) (io.WriteCloser, error) {
-	return nopWriteCloser{Writer: dst}, nil
+func wrapChildOutputWriter(dst io.Writer, secretValues []string) (io.WriteCloser, error) {
+	return scrub.NewWriter(dst, secretValues), nil
 }
