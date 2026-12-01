@@ -1,0 +1,143 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config holds the declarative YAML configuration for the Goatwarden Broker.
+type Config struct {
+	Server    ServerConfig     `yaml:"server"`
+	Database  DatabaseConfig   `yaml:"database"`
+	Log       LogConfig        `yaml:"log"`
+	Approvers []ApproverConfig `yaml:"approvers"`
+	Provider  ProviderConfig   `yaml:"provider"`
+	Policy    PolicyConfig     `yaml:"policy"`
+}
+
+type ServerConfig struct {
+	ListenAddr        string        `yaml:"listen_addr"`
+	ExternalURL       string        `yaml:"external_url"`
+	RequestDefaultTTL time.Duration `yaml:"request_default_ttl"`
+	RequestMaxTTL     time.Duration `yaml:"request_max_ttl"`
+	GrantTTL          time.Duration `yaml:"grant_ttl"`
+}
+
+type DatabaseConfig struct {
+	Path string `yaml:"path"`
+}
+
+type LogConfig struct {
+	Level string `yaml:"level"`
+}
+
+type ApproverConfig struct {
+	ID    string `yaml:"id"`
+	Token string `yaml:"token"`
+}
+
+type ProviderConfig struct {
+	Type       string                     `yaml:"type"`
+	Infisical  InfisicalConfig            `yaml:"infisical"`
+	Namespaces map[string]NamespaceConfig `yaml:"namespaces"`
+	// Static holds optional namespace -> key -> value secrets for local development/testing.
+	Static map[string]map[string]string `yaml:"static"`
+}
+
+type InfisicalConfig struct {
+	BaseURL      string `yaml:"base_url"`
+	ClientID     string `yaml:"client_id"`
+	ClientSecret string `yaml:"client_secret"`
+}
+
+type NamespaceConfig struct {
+	WorkspaceID string `yaml:"workspace_id"`
+	Environment string `yaml:"environment"`
+	SecretPath  string `yaml:"secret_path"`
+}
+
+type PolicyConfig struct {
+	Rules []PolicyRuleConfig `yaml:"rules"`
+}
+
+type PolicyRuleConfig struct {
+	Name          string   `yaml:"name"`
+	Agents        []string `yaml:"agents"`
+	AgentTags     []string `yaml:"agent_tags"`
+	SecretRefs    []string `yaml:"secret_refs"`
+	Modes         []string `yaml:"modes"`
+	CommandRegex  string   `yaml:"command_regex"`
+	Effect        string   `yaml:"effect"`
+}
+
+// Load reads and validates a Broker YAML configuration file from disk.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+	return Parse(data)
+}
+
+// Parse unmarshals and validates Broker YAML configuration bytes, applying defaults.
+func Parse(data []byte) (*Config, error) {
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse yaml config: %w", err)
+	}
+	cfg.ApplyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// ApplyDefaults fills omitted Broker configuration values with safe defaults.
+func (c *Config) ApplyDefaults() {
+	if c.Server.ListenAddr == "" {
+		c.Server.ListenAddr = ":8080"
+	}
+	if c.Server.RequestDefaultTTL <= 0 {
+		c.Server.RequestDefaultTTL = 5 * time.Minute
+	}
+	if c.Server.RequestMaxTTL <= 0 {
+		c.Server.RequestMaxTTL = 30 * time.Minute
+	}
+	if c.Server.GrantTTL <= 0 {
+		c.Server.GrantTTL = 60 * time.Second
+	}
+	if c.Database.Path == "" {
+		c.Database.Path = "goatwarden.db"
+	}
+	if c.Log.Level == "" {
+		c.Log.Level = "info"
+	}
+	if c.Provider.Type == "" {
+		c.Provider.Type = "memory"
+	}
+}
+
+// Validate checks required Broker configuration invariants.
+func (c *Config) Validate() error {
+	if c.Server.RequestDefaultTTL > c.Server.RequestMaxTTL {
+		return fmt.Errorf("server.request_default_ttl (%s) exceeds server.request_max_ttl (%s)",
+			c.Server.RequestDefaultTTL, c.Server.RequestMaxTTL)
+	}
+	seenApprovers := make(map[string]struct{}, len(c.Approvers))
+	for i, a := range c.Approvers {
+		if a.ID == "" {
+			return fmt.Errorf("approvers[%d].id must not be empty", i)
+		}
+		if a.Token == "" {
+			return fmt.Errorf("approvers[%d].token must not be empty", i)
+		}
+		if _, dup := seenApprovers[a.ID]; dup {
+			return fmt.Errorf("duplicate approver id %q", a.ID)
+		}
+		seenApprovers[a.ID] = struct{}{}
+	}
+	return nil
+}
