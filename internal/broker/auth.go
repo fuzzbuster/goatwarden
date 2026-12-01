@@ -25,21 +25,34 @@ type approverEntry struct {
 	tokenDigest [sha256.Size]byte
 }
 
+// AuthenticateApprover verifies an Approver token in constant time and returns
+// the matching Approver ID if valid.
+func (b *Broker) AuthenticateApprover(token string) (string, bool) {
+	if token == "" {
+		return "", false
+	}
+	providedDigest := sha256.Sum256([]byte(token))
+
+	matchedID := ""
+	for _, a := range b.approvers {
+		if subtle.ConstantTimeCompare(providedDigest[:], a.tokenDigest[:]) == 1 {
+			matchedID = a.id
+		}
+	}
+	if matchedID == "" {
+		return "", false
+	}
+	return matchedID, true
+}
+
 func (b *Broker) requireApprover(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		token, ok := extractBearerToken(c.Request().Header.Get("Authorization"))
 		if !ok {
 			return writeError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
 		}
-		providedDigest := sha256.Sum256([]byte(token))
-
-		matchedID := ""
-		for _, a := range b.approvers {
-			if subtle.ConstantTimeCompare(providedDigest[:], a.tokenDigest[:]) == 1 {
-				matchedID = a.id
-			}
-		}
-		if matchedID == "" {
+		matchedID, ok := b.AuthenticateApprover(token)
+		if !ok {
 			return writeError(c, http.StatusUnauthorized, "unauthorized", "invalid approver token")
 		}
 		c.Set(ctxKeyApproverID, matchedID)

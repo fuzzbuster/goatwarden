@@ -1,7 +1,9 @@
 package broker
 
 import (
+	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -17,6 +19,39 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
+var (
+	// ErrNotFound indicates a requested Broker resource does not exist.
+	ErrNotFound = errors.New("not found")
+	// ErrConflict indicates a state-transition conflict (such as duplicate decision or expired request).
+	ErrConflict = errors.New("conflict")
+	// ErrInvalidInput indicates invalid request parameters or filter syntax.
+	ErrInvalidInput = errors.New("invalid input")
+)
+
+const defaultMaxPollWait = 20 * time.Second
+
+// PendingRequestEvent carries non-secret metadata for a newly pending Access Request
+// delivered to outbound Notifiers.
+type PendingRequestEvent struct {
+	RequestID  string
+	AgentID    string
+	AgentName  string
+	AgentTags  []string
+	SecretRefs []string
+	Mode       string
+	Command    []string
+	Action     string
+	Reason     string
+	ClientIP   string
+	ExpiresAt  time.Time
+	CreatedAt  time.Time
+}
+
+// PendingNotifier alerts Approvers when a new Access Request enters the pending state.
+type PendingNotifier interface {
+	NotifyPending(ctx context.Context, event PendingRequestEvent) error
+}
+
 // Options configures a Goatwarden Broker instance.
 type Options struct {
 	DB                *ent.Client
@@ -25,10 +60,12 @@ type Options struct {
 	Namespaces        []string
 	Clock             clock.Clock
 	Logger            *slog.Logger
+	Notifier          PendingNotifier
 	Approvers         []config.ApproverConfig
 	RequestDefaultTTL time.Duration
 	RequestMaxTTL     time.Duration
 	GrantTTL          time.Duration
+	MaxPollWait       time.Duration
 }
 
 // Broker coordinates authentication, Policy Rule evaluation, Grants, JIT secret
@@ -41,10 +78,13 @@ type Broker struct {
 	namespaces        []string
 	clock             clock.Clock
 	logger            *slog.Logger
+	notifier          PendingNotifier
+	waiters           *requestWaiterHub
 	approvers         []approverEntry
 	requestDefaultTTL time.Duration
 	requestMaxTTL     time.Duration
 	grantTTL          time.Duration
+	maxPollWait       time.Duration
 }
 
 type apiError struct {
@@ -78,6 +118,9 @@ func New(opts Options) (*Broker, error) {
 	if opts.GrantTTL <= 0 {
 		opts.GrantTTL = 60 * time.Second
 	}
+	if opts.MaxPollWait <= 0 {
+		opts.MaxPollWait = defaultMaxPollWait
+	}
 
 	namespaces := normalizeNamespaces(opts.Namespaces)
 
@@ -104,10 +147,13 @@ func New(opts Options) (*Broker, error) {
 		namespaces:        namespaces,
 		clock:             opts.Clock,
 		logger:            opts.Logger,
+		notifier:          opts.Notifier,
+		waiters:           newRequestWaiterHub(),
 		approvers:         approvers,
 		requestDefaultTTL: opts.RequestDefaultTTL,
 		requestMaxTTL:     opts.RequestMaxTTL,
 		grantTTL:          opts.GrantTTL,
+		maxPollWait:       opts.MaxPollWait,
 	}
 
 	b.registerRoutes()
@@ -124,10 +170,21 @@ func (b *Broker) registerRoutes() {
 	admin.GET("/agents", b.handleListAgents)
 	admin.POST("/agents/:id/revoke", b.handleRevokeAgent)
 
+	approvals := b.echo.Group("/v1/approvals", b.requireApprover)
+	approvals.GET("", b.handleListApprovals)
+	approvals.GET("/:id", b.handleGetApproval)
+	approvals.POST("/:id/approve", b.handleApproveRequest)
+	approvals.POST("/:id/deny", b.handleDenyRequest)
+
+	auditGroup := b.echo.Group("/v1/audit", b.requireApprover)
+	auditGroup.GET("", b.handleQueryAudit)
+
 	agentAPI := b.echo.Group("/v1", b.requireAgent)
 	agentAPI.GET("/secrets", b.handleListSecrets)
 	agentAPI.POST("/requests", b.handleCreateRequest)
+	agentAPI.GET("/requests/:id", b.handleGetRequest)
 	agentAPI.POST("/requests/:id/redeem", b.handleRedeemRequest)
+	agentAPI.POST("/requests/:id/complete", b.handleCompleteRequest)
 }
 
 // Handler returns the Broker's HTTP handler for serving or testing.
@@ -138,6 +195,11 @@ func (b *Broker) Handler() http.Handler {
 // Echo returns the underlying Echo router.
 func (b *Broker) Echo() *echo.Echo {
 	return b.echo
+}
+
+// Clock returns the Broker's configured Clock.
+func (b *Broker) Clock() clock.Clock {
+	return b.clock
 }
 
 func writeError(c echo.Context, status int, code, message string) error {
