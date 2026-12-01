@@ -870,6 +870,9 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		if strings.Contains(stdout, "SHOULD_NOT_RUN") {
 			t.Fatalf("child command executed despite policy denial")
 		}
+		if want := "goatwarden: access request denied by policy\n"; stderr != want {
+			t.Fatalf("stderr = %q, want %q", stderr, want)
+		}
 	})
 
 	t.Run("cli --timeout elapsed exits 124 without executing command", func(t *testing.T) {

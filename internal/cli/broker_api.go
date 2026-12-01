@@ -176,8 +176,9 @@ func (a *brokerAPI) CreateAccessRequest(ctx context.Context, payload createAcces
 		return nil, fmt.Errorf("submit access request to broker: %w", err)
 	}
 	if resp.StatusCode() == http.StatusForbidden {
-		if errResp.Message != "" {
-			return nil, fmt.Errorf("%w: %s", errPolicyDenied, errResp.Message)
+		msg := strings.TrimSpace(errResp.Message)
+		if msg != "" && !strings.EqualFold(msg, errPolicyDenied.Error()) {
+			return nil, fmt.Errorf("%w: %s", errPolicyDenied, msg)
 		}
 		return nil, errPolicyDenied
 	}
