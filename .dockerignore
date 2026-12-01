@@ -1,0 +1,10 @@
+.git
+.gitignore
+.scratch
+.env
+docs
+deploy/goatwarden.yaml
+*.db
+*.db-shm
+*.db-wal
+goatwarden

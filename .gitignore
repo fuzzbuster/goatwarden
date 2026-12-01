@@ -12,6 +12,7 @@
 *.sqlite
 .env
 .env.local
+deploy/goatwarden.yaml
 
 # OS / Editor
 .DS_Store

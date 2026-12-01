@@ -1,0 +1,154 @@
+# Goatwarden Broker configuration example.
+# Copy this file to deploy/goatwarden.yaml and replace all placeholder secrets
+# before starting the Docker Compose stack.
+#
+# Reference: internal/config/config.go
+
+server:
+  # Internal HTTP listen address inside the container (terminated behind Caddy TLS).
+  listen_addr: ":8080"
+  # Public HTTPS base URL of the Goatwarden Broker used to build Web approval links
+  # delivered by outbound Notifiers. Must match GOATWARDEN_DOMAIN in .env / Caddyfile.
+  external_url: "https://gw.example.com"
+  # Default expiration window for pending Access Requests when an Agent omits ttl_seconds.
+  request_default_ttl: 5m
+  # Maximum expiration window allowed for any Access Request.
+  request_max_ttl: 30m
+  # Short redemption lifetime of an issued one_shot Grant after approval.
+  grant_ttl: 60s
+
+database:
+  # SQLite database file stored on the persistent /data volume (zero plaintext secrets stored).
+  path: "/data/goatwarden.db"
+
+log:
+  # Structured JSON log verbosity: debug, info, warn, error.
+  level: "info"
+
+web:
+  # Secret key used to sign Approver Web UI session cookies (generate 32+ random bytes).
+  session_secret: "replace-with-32-byte-random-hex-session-secret"
+  # Keep true behind Caddy HTTPS so session cookies include the Secure flag.
+  # Set false only when testing plain HTTP on localhost without TLS.
+  cookie_secure: true
+  # Lifetime of an authenticated Approver Web UI session cookie.
+  session_ttl: 12h
+
+# Human Approvers authorized to inspect pending Access Requests, approve/deny them,
+# manage Agents, and view Audit Events via the Web UI or Admin REST API.
+approvers:
+  - id: "alice"
+    token: "replace-with-strong-random-approver-token"
+
+# Secret Provider configuration. Only the Broker talks to the Secret Provider over
+# the internal Docker network; Agents only reference logical Namespaces (<namespace>/<KEY>).
+provider:
+  # Supported types: "infisical" (production) or "memory" (local development only).
+  type: "infisical"
+
+  # Infisical OSS Universal Auth credentials (Machine Identity with read-only access).
+  infisical:
+    base_url: "http://infisical:8080"
+    client_id: "replace-with-infisical-universal-auth-client-id"
+    client_secret: "replace-with-infisical-universal-auth-client-secret"
+
+  # Logical Namespaces exposed to Agents and Policy Rules, hiding Infisical IDs and paths.
+  namespaces:
+    dev:
+      workspace_id: "00000000-0000-0000-0000-000000000000"
+      environment: "dev"
+      secret_path: "/"
+    prod:
+      workspace_id: "00000000-0000-0000-0000-000000000000"
+      environment: "prod"
+      secret_path: "/"
+    prod/billing:
+      workspace_id: "00000000-0000-0000-0000-000000000000"
+      environment: "prod"
+      secret_path: "/billing"
+
+  # For local standalone development without Infisical, switch provider.type to "memory"
+  # and define static Namespace secrets below:
+  # static:
+  #   dev:
+  #     REDIS_URL: "redis://localhost:6379"
+
+# Policy Rules are evaluated top-to-bottom on first match per Secret Reference,
+# with a strict default-deny fallback and deny-first multi-secret aggregation.
+policy:
+  rules:
+    # Block obvious secret exfiltration commands against production Secret References.
+    - name: "deny-prod-env-dump"
+      secret_refs:
+        - "prod/**"
+      modes:
+        - "cli"
+      command_regex: "(^|[;&|\\s])(env|printenv|set|echo\\s+\\$)"
+      effect: "deny"
+
+    # Allow routine development secrets to auto-approve for Agents tagged "dev".
+    - name: "auto-approve-dev"
+      agent_tags:
+        - "dev"
+      secret_refs:
+        - "dev/*"
+      modes:
+        - "cli"
+        - "api"
+      effect: "auto_approve"
+
+    # Lock high-sensitivity billing secrets to explicit CLI commands with human approval.
+    - name: "require-approval-prod-billing-cli"
+      agents:
+        - "release-agent"
+      agent_tags:
+        - "billing"
+      secret_refs:
+        - "prod/billing/*"
+      modes:
+        - "cli"
+      command_regex: "^(stripe|./scripts/billing-)"
+      effect: "require_approval"
+
+    # Require human approval for all other production CLI invocations by Agents tagged "prod".
+    - name: "require-approval-prod"
+      agent_tags:
+        - "prod"
+      secret_refs:
+        - "prod/*"
+      modes:
+        - "cli"
+      effect: "require_approval"
+
+# Outbound Notifiers alert Approvers asynchronously whenever an Access Request enters pending.
+# Remove or comment out any Notifier channel you do not use.
+# Note: When running under Docker Compose, outbound SaaS Notifiers (Telegram, Feishu,
+# external Webhooks) require uncommenting the egress network on the goatwarden service.
+notifiers:
+  timeout: 5s
+
+  # Generic JSON Webhook Notifier (optionally signed via X-Goatwarden-Signature-256).
+  webhooks:
+    - name: "ops-webhook"
+      url: "https://hooks.example.com/goatwarden"
+      secret: "replace-with-webhook-hmac-secret"
+      headers:
+        X-Source: "goatwarden-broker"
+      timeout: 5s
+
+  # Telegram Notifier via Telegram Bot API sendMessage.
+  telegram:
+    name: "telegram-approvers"
+    bot_token: "123456789:replace-with-telegram-bot-token"
+    chat_id: "-1001234567890"
+    chat_ids:
+      - "-1001234567890"
+    api_base_url: "https://api.telegram.org"
+    timeout: 5s
+
+  # Feishu custom bot webhook Notifier (supports optional HMAC-SHA256 secret signing).
+  feishu:
+    name: "feishu-approvers"
+    webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/replace-with-hook-id"
+    secret: "replace-with-feishu-signing-secret"
+    timeout: 5s
