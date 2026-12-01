@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -120,6 +121,14 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Provider.Type == "" {
 		c.Provider.Type = "memory"
+	} else {
+		c.Provider.Type = strings.ToLower(strings.TrimSpace(c.Provider.Type))
+	}
+	for name, ns := range c.Provider.Namespaces {
+		if strings.TrimSpace(ns.SecretPath) == "" {
+			ns.SecretPath = "/"
+			c.Provider.Namespaces[name] = ns
+		}
 	}
 }
 
@@ -186,6 +195,66 @@ func (c *Config) Validate() error {
 	}
 	if _, err := c.Policy.BuildEngine(); err != nil {
 		return err
+	}
+	if err := c.validateProvider(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *Config) validateProvider() error {
+	switch strings.ToLower(strings.TrimSpace(c.Provider.Type)) {
+	case "", "memory":
+		return nil
+	case "infisical":
+		baseURL := strings.TrimSpace(c.Provider.Infisical.BaseURL)
+		if baseURL == "" {
+			return fmt.Errorf("provider.infisical.base_url must not be empty")
+		}
+		parsedURL, err := url.Parse(baseURL)
+		if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" {
+			return fmt.Errorf("provider.infisical.base_url must be a valid http or https URL")
+		}
+		if strings.TrimSpace(c.Provider.Infisical.ClientID) == "" {
+			return fmt.Errorf("provider.infisical.client_id must not be empty")
+		}
+		if strings.TrimSpace(c.Provider.Infisical.ClientSecret) == "" {
+			return fmt.Errorf("provider.infisical.client_secret must not be empty")
+		}
+		if len(c.Provider.Namespaces) == 0 {
+			return fmt.Errorf("provider.namespaces must define at least one namespace for infisical provider")
+		}
+		for name, ns := range c.Provider.Namespaces {
+			if err := validateNamespaceName(name); err != nil {
+				return err
+			}
+			if strings.TrimSpace(ns.WorkspaceID) == "" {
+				return fmt.Errorf("provider.namespaces[%q].workspace_id must not be empty", name)
+			}
+			if strings.TrimSpace(ns.Environment) == "" {
+				return fmt.Errorf("provider.namespaces[%q].environment must not be empty", name)
+			}
+			if !strings.HasPrefix(ns.SecretPath, "/") {
+				return fmt.Errorf("provider.namespaces[%q].secret_path must start with '/'", name)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported provider.type %q", c.Provider.Type)
+	}
+}
+
+func validateNamespaceName(name string) error {
+	if name == "" {
+		return fmt.Errorf("provider.namespaces contains an empty namespace name")
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
+		return fmt.Errorf("provider.namespaces[%q]: must not have leading or trailing slash", name)
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("provider.namespaces[%q]: malformed namespace segment", name)
+		}
 	}
 	return nil
 }

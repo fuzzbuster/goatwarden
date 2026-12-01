@@ -54,7 +54,8 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 	}
 	defer func() { _ = db.Close() }()
 
-	secretProvider, err := buildSecretProvider(cfg.Provider)
+	clk := clock.RealClock{}
+	secretProvider, err := BuildSecretProvider(cfg.Provider, clk)
 	if err != nil {
 		return err
 	}
@@ -69,7 +70,7 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 		Provider:          secretProvider,
 		Policy:            policyEngine,
 		Namespaces:        cfg.Provider.ConfiguredNamespaces(),
-		Clock:             clock.RealClock{},
+		Clock:             clk,
 		Logger:            logger,
 		Approvers:         cfg.Approvers,
 		RequestDefaultTTL: cfg.Server.RequestDefaultTTL,
@@ -106,10 +107,27 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 	}
 }
 
-func buildSecretProvider(cfg config.ProviderConfig) (provider.SecretProvider, error) {
+// BuildSecretProvider constructs the configured SecretProvider implementation from YAML config.
+func BuildSecretProvider(cfg config.ProviderConfig, clk clock.Clock) (provider.SecretProvider, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Type)) {
 	case "", "memory":
 		return provider.NewMemoryProvider(cfg.Static), nil
+	case "infisical":
+		namespaces := make(map[string]provider.InfisicalNamespace, len(cfg.Namespaces))
+		for name, ns := range cfg.Namespaces {
+			namespaces[name] = provider.InfisicalNamespace{
+				WorkspaceID: ns.WorkspaceID,
+				Environment: ns.Environment,
+				SecretPath:  ns.SecretPath,
+			}
+		}
+		return provider.NewInfisicalProvider(provider.InfisicalOptions{
+			BaseURL:      cfg.Infisical.BaseURL,
+			ClientID:     cfg.Infisical.ClientID,
+			ClientSecret: cfg.Infisical.ClientSecret,
+			Namespaces:   namespaces,
+			Clock:        clk,
+		})
 	default:
 		return nil, fmt.Errorf("unsupported secret provider type %q", cfg.Type)
 	}

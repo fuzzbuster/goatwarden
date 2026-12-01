@@ -176,6 +176,181 @@ policy:
 	}
 }
 
+func TestParseYAMLConfigInfisicalProviderAndNamespaces(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+provider:
+  type: "infisical"
+  infisical:
+    base_url: "http://infisical:8080/"
+    client_id: "cid-abc"
+    client_secret: "csec-xyz"
+  namespaces:
+    prod/billing:
+      workspace_id: "ws-prod"
+      environment: "prod"
+      secret_path: "/billing"
+    dev:
+      workspace_id: "ws-dev"
+      environment: "dev"
+`))
+	if err != nil {
+		t.Fatalf("Parse infisical config failed: %v", err)
+	}
+	if cfg.Provider.Type != "infisical" {
+		t.Fatalf("expected provider.type infisical, got %q", cfg.Provider.Type)
+	}
+	if cfg.Provider.Infisical.BaseURL != "http://infisical:8080/" {
+		t.Fatalf("unexpected base_url: %q", cfg.Provider.Infisical.BaseURL)
+	}
+	if got := cfg.Provider.Namespaces["prod/billing"]; got.WorkspaceID != "ws-prod" || got.Environment != "prod" || got.SecretPath != "/billing" {
+		t.Fatalf("unexpected prod/billing namespace config: %+v", got)
+	}
+	if got := cfg.Provider.Namespaces["dev"]; got.SecretPath != "/" {
+		t.Fatalf("expected dev namespace secret_path to default to '/', got %q", got.SecretPath)
+	}
+	gotNamespaces := cfg.Provider.ConfiguredNamespaces()
+	wantNamespaces := []string{"dev", "prod/billing"}
+	if len(gotNamespaces) != len(wantNamespaces) || gotNamespaces[0] != wantNamespaces[0] || gotNamespaces[1] != wantNamespaces[1] {
+		t.Fatalf("expected infisical configured namespaces %v, got %v", wantNamespaces, gotNamespaces)
+	}
+}
+
+func TestParseYAMLConfigRejectsInvalidInfisicalAndProviderConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "unsupported provider type",
+			yaml: `
+provider:
+  type: "unknown-backend"
+`,
+		},
+		{
+			name: "infisical missing base_url",
+			yaml: `
+provider:
+  type: "infisical"
+  infisical:
+    client_id: "cid"
+    client_secret: "csec"
+  namespaces:
+    prod:
+      workspace_id: "ws-1"
+      environment: "prod"
+`,
+		},
+		{
+			name: "infisical invalid base_url scheme",
+			yaml: `
+provider:
+  type: "infisical"
+  infisical:
+    base_url: "ftp://infisical:8080"
+    client_id: "cid"
+    client_secret: "csec"
+  namespaces:
+    prod:
+      workspace_id: "ws-1"
+      environment: "prod"
+`,
+		},
+		{
+			name: "infisical missing client_secret",
+			yaml: `
+provider:
+  type: "infisical"
+  infisical:
+    base_url: "http://infisical:8080"
+    client_id: "cid"
+  namespaces:
+    prod:
+      workspace_id: "ws-1"
+      environment: "prod"
+`,
+		},
+		{
+			name: "infisical missing namespaces",
+			yaml: `
+provider:
+  type: "infisical"
+  infisical:
+    base_url: "http://infisical:8080"
+    client_id: "cid"
+    client_secret: "csec"
+`,
+		},
+		{
+			name: "infisical namespace missing workspace_id",
+			yaml: `
+provider:
+  type: "infisical"
+  infisical:
+    base_url: "http://infisical:8080"
+    client_id: "cid"
+    client_secret: "csec"
+  namespaces:
+    prod:
+      environment: "prod"
+`,
+		},
+		{
+			name: "infisical namespace missing environment",
+			yaml: `
+provider:
+  type: "infisical"
+  infisical:
+    base_url: "http://infisical:8080"
+    client_id: "cid"
+    client_secret: "csec"
+  namespaces:
+    prod:
+      workspace_id: "ws-1"
+`,
+		},
+		{
+			name: "infisical namespace secret_path without leading slash",
+			yaml: `
+provider:
+  type: "infisical"
+  infisical:
+    base_url: "http://infisical:8080"
+    client_id: "cid"
+    client_secret: "csec"
+  namespaces:
+    prod:
+      workspace_id: "ws-1"
+      environment: "prod"
+      secret_path: "billing"
+`,
+		},
+		{
+			name: "infisical malformed namespace name",
+			yaml: `
+provider:
+  type: "infisical"
+  infisical:
+    base_url: "http://infisical:8080"
+    client_id: "cid"
+    client_secret: "csec"
+  namespaces:
+    "/prod":
+      workspace_id: "ws-1"
+      environment: "prod"
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(tc.yaml)); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
 func TestConfiguredNamespacesCollectsAndSortsNamespaces(t *testing.T) {
 	cfg, err := config.Parse([]byte(`
 provider:
