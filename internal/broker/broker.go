@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goatwarden/goatwarden/internal/clock"
@@ -80,6 +81,7 @@ type Broker struct {
 	logger            *slog.Logger
 	notifier          PendingNotifier
 	waiters           *requestWaiterHub
+	redeeming         sync.Map // access request ID -> in-flight redemption
 	approvers         []approverEntry
 	sessionAuth       ApproverSessionAuthenticator
 	requestDefaultTTL time.Duration

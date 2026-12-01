@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -211,6 +210,12 @@ func handleTerminalDecision(ar *accessRequestResponse, stderr io.Writer) error {
 	}
 }
 
+const childWaitDelay = 2 * time.Second
+
+type childSignal struct{ os.Signal }
+
+func (s childSignal) Error() string { return s.String() }
+
 func runChildProcess(
 	ctx context.Context,
 	commandArgv []string,
@@ -220,64 +225,53 @@ func runChildProcess(
 	stderr io.Writer,
 	secretValues []string,
 ) (exitCode int, durationMS int64, startErr error) {
-	child := exec.Command(commandArgv[0], commandArgv[1:]...)
-	child.Env = childEnv
-	child.Stdin = stdin
-
-	stdoutPipe, err := child.StdoutPipe()
-	if err != nil {
-		return 1, 0, fmt.Errorf("create child stdout pipe: %w", err)
-	}
-	stderrPipe, err := child.StderrPipe()
-	if err != nil {
-		return 1, 0, fmt.Errorf("create child stderr pipe: %w", err)
-	}
-
-	startTime := time.Now()
-	if err := child.Start(); err != nil {
-		return 127, time.Since(startTime).Milliseconds(), fmt.Errorf("start target command %q: %w", commandArgv[0], err)
-	}
-
-	// Forward OS signals (SIGINT, SIGTERM) and context cancellation to the child process.
-	doneCh := make(chan struct{})
-	sigCh := make(chan os.Signal, 4)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	go func() {
-		defer signal.Stop(sigCh)
-		for {
-			select {
-			case <-doneCh:
-				return
-			case sig := <-sigCh:
-				if child.Process != nil {
-					_ = child.Process.Signal(sig)
-				}
-			case <-ctx.Done():
-				if child.Process != nil {
-					_ = child.Process.Signal(syscall.SIGTERM)
-				}
-				return
-			}
+		select {
+		case sig := <-sigCh:
+			cancel(childSignal{sig})
+		case <-ctx.Done():
 		}
 	}()
 
-	var copyWG sync.WaitGroup
-	copyWG.Add(2)
-	go func() {
-		defer copyWG.Done()
-		_ = copyChildStream(stdout, stdoutPipe, secretValues)
-	}()
-	go func() {
-		defer copyWG.Done()
-		_ = copyChildStream(stderr, stderrPipe, secretValues)
-	}()
+	out := scrub.NewWriter(stdout, secretValues)
+	errOut := scrub.NewWriter(stderr, secretValues)
+	child := exec.CommandContext(ctx, commandArgv[0], commandArgv[1:]...)
+	child.Env = childEnv
+	child.Stdin, child.Stdout, child.Stderr = stdin, out, errOut
+	child.Cancel = func() error {
+		if sig, ok := context.Cause(ctx).(childSignal); ok {
+			return child.Process.Signal(sig.Signal)
+		}
+		return child.Process.Signal(syscall.SIGTERM)
+	}
+	// Bound waits for an unresponsive child or output pipes left open by descendants.
+	child.WaitDelay = childWaitDelay
 
-	copyWG.Wait()
+	startTime := time.Now()
+	err := child.Start()
+	child.Env = nil
+	clear(childEnv)
+	if err != nil {
+		return 127, time.Since(startTime).Milliseconds(), fmt.Errorf("start target command %q: %w", commandArgv[0], err)
+	}
+
 	waitErr := child.Wait()
-	close(doneCh)
+	flushErr := errors.Join(out.Close(), errOut.Close())
 	durationMS = time.Since(startTime).Milliseconds()
 
+	if _, signaled := context.Cause(ctx).(childSignal); signaled && errors.Is(waitErr, context.Canceled) {
+		// A child that handles the forwarded signal and exits successfully stays successful.
+		waitErr = nil
+	}
 	if waitErr == nil {
+		if flushErr != nil {
+			return 1, durationMS, fmt.Errorf("flush target command output: %w", flushErr)
+		}
 		return 0, durationMS, nil
 	}
 
@@ -289,14 +283,4 @@ func runChildProcess(
 		return execExitErr.ExitCode(), durationMS, nil
 	}
 	return 1, durationMS, waitErr
-}
-
-func copyChildStream(dst io.Writer, src io.Reader, secretValues []string) error {
-	w := scrub.NewWriter(dst, secretValues)
-	_, copyErr := io.Copy(w, src)
-	closeErr := w.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	return closeErr
 }

@@ -178,6 +178,9 @@ func validateEnvVarName(name string) error {
 	if name == "" {
 		return fmt.Errorf("environment variable name must not be empty")
 	}
+	if isBrokerCredentialEnv(name) {
+		return fmt.Errorf("environment variable name %q is reserved for Broker authentication", name)
+	}
 	for _, r := range name {
 		if r == '=' || r == 0 || unicode.IsSpace(r) {
 			return fmt.Errorf("invalid environment variable name %q", name)
@@ -186,7 +189,11 @@ func validateEnvVarName(name string) error {
 	return nil
 }
 
-// buildChildEnviron merges the inherited process environment (excluding GOATWARDEN_TOKEN),
+func isBrokerCredentialEnv(name string) bool {
+	return strings.EqualFold(name, envAgentToken) || strings.EqualFold(name, envApproverToken)
+}
+
+// buildChildEnviron merges the inherited process environment (excluding Broker credentials),
 // plain literal overrides from --env-file, and redeemed secrets strictly in memory.
 func buildChildEnviron(baseEnviron []string, plan *envPlan, redeemed map[string]string) ([]string, error) {
 	overrides := make(map[string]string, len(plan.literalEnvs)+len(plan.secretMappings))
@@ -208,7 +215,7 @@ func buildChildEnviron(baseEnviron []string, plan *envPlan, redeemed map[string]
 		if !ok {
 			continue
 		}
-		if k == envAgentToken {
+		if isBrokerCredentialEnv(k) {
 			continue
 		}
 		if overrideVal, overridden := overrides[k]; overridden {

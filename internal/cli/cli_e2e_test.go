@@ -443,6 +443,7 @@ func TestCLIRunAutoApproveThreeLayerMappingAndCompletionAudit(t *testing.T) {
 	env := newCLITestEnv(t, testBrokerOpts{})
 	t.Setenv("GOATWARDEN_URL", env.server.URL)
 	t.Setenv("GOATWARDEN_TOKEN", env.agentKey)
+	t.Setenv("GOATWARDEN_APPROVER_TOKEN", env.approverToken)
 
 	isolatedTmp := t.TempDir()
 	t.Setenv("TMPDIR", isolatedTmp)
@@ -480,6 +481,7 @@ func TestCLIRunAutoApproveThreeLayerMappingAndCompletionAudit(t *testing.T) {
 		"EXPORTED_PLAIN",
 		"OVERRIDE_ME",
 		"GOATWARDEN_TOKEN",
+		"GOATWARDEN_APPROVER_TOKEN",
 	)...)
 
 	stdout, stderr, err := runCLI(context.Background(), args...)
@@ -509,8 +511,10 @@ func TestCLIRunAutoApproveThreeLayerMappingAndCompletionAudit(t *testing.T) {
 			t.Errorf("child env[%q] sha256 = %q, want %q (for %q)", k, gotEnvHashes[k], sha256Hex(want), want)
 		}
 	}
-	if _, leaked := gotEnvHashes["GOATWARDEN_TOKEN"]; leaked {
-		t.Errorf("child process unexpectedly inherited GOATWARDEN_TOKEN")
+	for _, name := range []string{"GOATWARDEN_TOKEN", "GOATWARDEN_APPROVER_TOKEN"} {
+		if _, leaked := gotEnvHashes[name]; leaked {
+			t.Errorf("child process unexpectedly inherited %s", name)
+		}
 	}
 
 	// Verify zero temp files were written to TMPDIR.

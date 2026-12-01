@@ -2,13 +2,14 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/goatwarden/goatwarden/internal/ent"
 	"github.com/goatwarden/goatwarden/internal/ent/accessrequest"
+	"github.com/goatwarden/goatwarden/internal/ent/agent"
 	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
 	"github.com/goatwarden/goatwarden/internal/ent/grant"
 	"github.com/goatwarden/goatwarden/internal/provider"
@@ -27,14 +28,8 @@ func (b *Broker) handleRedeemRequest(c echo.Context) error {
 	}
 
 	ctx := c.Request().Context()
-	now := b.clock.Now().UTC()
-	clientIP := c.RealIP()
-
 	ar, err := b.db.AccessRequest.Query().
-		Where(
-			accessrequest.IDEQ(reqID),
-			accessrequest.AgentIDEQ(ag.ID),
-		).
+		Where(accessrequest.IDEQ(reqID), accessrequest.AgentIDEQ(ag.ID)).
 		Only(ctx)
 	if err != nil {
 		if ent.IsNotFound(err) {
@@ -44,19 +39,23 @@ func (b *Broker) handleRedeemRequest(c echo.Context) error {
 		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to load access request")
 	}
 
+	now := b.clock.Now().UTC()
 	if ar.Status == accessrequest.StatusPending && !ar.ExpiresAt.After(now) {
 		_, _ = b.expireRequestIfDue(ctx, ar.ID, now)
 	}
-
 	if ar.Status != accessrequest.StatusApproved {
 		return writeError(c, http.StatusConflict, "grant_not_redeemable", "access request is not in approved state")
 	}
 
+	// Keep duplicate calls from fetching in parallel on this Broker. Only the
+	// database transaction below decides who can receive secrets.
+	if _, inFlight := b.redeeming.LoadOrStore(ar.ID, struct{}{}); inFlight {
+		return writeError(c, http.StatusConflict, "grant_not_redeemable", "grant redemption is already in progress")
+	}
+	defer b.redeeming.Delete(ar.ID)
+
 	g, err := b.db.Grant.Query().
-		Where(
-			grant.RequestIDEQ(ar.ID),
-			grant.AgentIDEQ(ag.ID),
-		).
+		Where(grant.RequestIDEQ(ar.ID), grant.AgentIDEQ(ag.ID)).
 		Order(ent.Desc(grant.FieldCreatedAt)).
 		First(ctx)
 	if err != nil {
@@ -66,44 +65,23 @@ func (b *Broker) handleRedeemRequest(c echo.Context) error {
 		b.logger.Error("load grant failed", "error", err)
 		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to load grant")
 	}
-
-	// Atomically reserve a single use via conditional UPDATE (CAS).
-	// Ensures at most one concurrent Agent succeeds and expired Grants are rejected.
-	affected, err := b.db.Grant.Update().
-		Where(
-			grant.IDEQ(g.ID),
-			grant.AgentIDEQ(ag.ID),
-			grant.RemainingUsesGT(0),
-			grant.ExpiresAtGT(now),
-		).
-		AddRemainingUses(-1).
-		Save(ctx)
-	if err != nil {
-		b.logger.Error("atomic grant reservation failed", "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to reserve grant")
-	}
-	if affected == 0 {
-		return writeError(c, http.StatusConflict, "grant_not_redeemable", "grant is expired or already consumed")
+	if g.Mode != grant.ModeOneShot || g.RemainingUses != 1 || !g.ExpiresAt.After(b.clock.Now().UTC()) {
+		return writeError(c, http.StatusConflict, "grant_not_redeemable", "grant is not an active one-shot grant")
 	}
 
-	// Fetch approved secrets just-in-time from the Secret Provider without holding a DB transaction open.
+	// Fetch without holding a database transaction or persistently reserving a
+	// use. A failed fetch or Broker restart here leaves the Grant untouched.
 	secrets, err := b.fetchApprovedSecrets(ctx, g.ScopeSecretRefs)
 	if err != nil {
-		b.releaseReservedGrantUse(ctx, g.ID, g.MaxUses)
-		b.logger.Warn("secret provider fetch failed during redemption; grant restored",
-			"request_id", ar.ID,
-			"grant_id", g.ID,
-			"error", err,
-		)
+		b.logger.Warn("secret provider fetch failed during redemption", "request_id", ar.ID, "grant_id", g.ID, "error", err)
 		return writeError(c, http.StatusBadGateway, "provider_error", "failed to fetch secrets from secret provider")
 	}
+	defer clear(secrets)
 
-	// Finalize Grant consumption, Access Request state, and immutable Audit Event.
-	finalizeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-
-	if err := b.finalizeRedemption(finalizeCtx, ar, g, ag, clientIP, now); err != nil {
-		b.releaseReservedGrantUse(ctx, g.ID, g.MaxUses)
+	if err := b.finalizeRedemption(ctx, ar, g, ag, c.RealIP()); err != nil {
+		if errors.Is(err, ErrConflict) {
+			return writeError(c, http.StatusConflict, "grant_not_redeemable", "grant is no longer redeemable")
+		}
 		b.logger.Error("finalize grant redemption failed", "request_id", ar.ID, "grant_id", g.ID, "error", err)
 		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to finalize grant redemption")
 	}
@@ -144,31 +122,12 @@ func (b *Broker) fetchApprovedSecrets(ctx context.Context, secretRefs []string) 
 	return result, nil
 }
 
-func (b *Broker) releaseReservedGrantUse(parent context.Context, grantID string, maxUses int) {
-	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
-	defer cancel()
-	_, err := b.db.Grant.Update().
-		Where(
-			grant.IDEQ(grantID),
-			grant.RemainingUsesLT(maxUses),
-		).
-		AddRemainingUses(1).
-		Save(restoreCtx)
-	if err != nil {
-		b.logger.Error("failed to restore reserved grant use after provider error",
-			"grant_id", grantID,
-			"error", err,
-		)
-	}
-}
-
 func (b *Broker) finalizeRedemption(
 	ctx context.Context,
 	ar *ent.AccessRequest,
 	g *ent.Grant,
 	ag *ent.Agent,
 	clientIP string,
-	now time.Time,
 ) error {
 	tx, err := b.db.Tx(ctx)
 	if err != nil {
@@ -176,20 +135,37 @@ func (b *Broker) finalizeRedemption(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Grant.Update().
-		Where(grant.IDEQ(g.ID), grant.RemainingUsesEQ(0)).
+	// Recheck expiration and revocation after the provider call. Commit the
+	// one-shot use, request status and audit together, before writing the response.
+	now := b.clock.Now().UTC()
+	updated, err := tx.Grant.Update().
+		Where(
+			grant.IDEQ(g.ID),
+			grant.ModeEQ(grant.ModeOneShot),
+			grant.RemainingUsesEQ(1),
+			grant.ConsumedAtIsNil(),
+			grant.ExpiresAtGT(now),
+			grant.HasAgentWith(agent.RevokedAtIsNil()),
+		).
+		SetRemainingUses(0).
 		SetConsumedAt(now).
-		Save(ctx); err != nil {
+		Save(ctx)
+	if err != nil {
 		return err
 	}
+	if updated != 1 {
+		return ErrConflict
+	}
 
-	if g.Mode == grant.ModeOneShot {
-		if _, err := tx.AccessRequest.Update().
-			Where(accessrequest.IDEQ(ar.ID), accessrequest.StatusEQ(accessrequest.StatusApproved)).
-			SetStatus(accessrequest.StatusConsumed).
-			Save(ctx); err != nil {
-			return err
-		}
+	updated, err = tx.AccessRequest.Update().
+		Where(accessrequest.IDEQ(ar.ID), accessrequest.StatusEQ(accessrequest.StatusApproved)).
+		SetStatus(accessrequest.StatusConsumed).
+		Save(ctx)
+	if err != nil {
+		return err
+	}
+	if updated != 1 {
+		return ErrConflict
 	}
 
 	cmdOrAction := formatCommandOrAction(string(ar.Mode), ar.Command, derefString(ar.Action))

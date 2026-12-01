@@ -105,6 +105,7 @@ func (b *Broker) handleCreateAgent(c echo.Context) error {
 
 	resp := toAgentResponse(created)
 	resp.APIKey = plaintextKey
+	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusCreated, resp)
 }
 
