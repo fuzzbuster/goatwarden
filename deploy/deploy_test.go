@@ -1,7 +1,6 @@
 package deploy_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -31,18 +30,19 @@ func TestSampleBrokerConfigBootsRealBroker(t *testing.T) {
 		t.Fatalf("read sample broker config %q: %v", sampleConfigPath, err)
 	}
 
-	// Strictly decode with KnownFields(true) so any typo or schema drift against
-	// internal/config/config.go fails immediately.
-	var strictCfg config.Config
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if err := dec.Decode(&strictCfg); err != nil {
-		t.Fatalf("strict yaml decode of %q failed: %v", sampleConfigPath, err)
+	if _, err := config.Load(sampleConfigPath); err == nil || !strings.Contains(err.Error(), "example value") {
+		t.Fatalf("unconfigured sample should fail on placeholder credentials, got %v", err)
 	}
-
-	cfg, err := config.Load(sampleConfigPath)
+	configured := strings.NewReplacer(
+		"replace-with-32-byte-random-hex-session-secret", "test-only-session-secret-0123456789",
+		"replace-with-strong-random-approver-token", "test-only-approver-token-0123456789",
+		"replace-with-infisical-universal-auth-client-id", "test-client-id",
+		"replace-with-infisical-universal-auth-client-secret", "test-client-secret",
+		"00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000001",
+	).Replace(string(raw))
+	cfg, err := config.Parse([]byte(configured))
 	if err != nil {
-		t.Fatalf("config.Load(%q) failed: %v", sampleConfigPath, err)
+		t.Fatalf("parse configured sample %q: %v", sampleConfigPath, err)
 	}
 
 	if cfg.Database.Path != "/data/goatwarden.db" {
@@ -79,15 +79,8 @@ func TestSampleBrokerConfigBootsRealBroker(t *testing.T) {
 		}
 	}
 
-	// Verify all three Notifier adapters (Generic Webhook, Telegram, Feishu) are configured.
-	if len(cfg.Notifiers.Webhooks) == 0 {
-		t.Fatalf("expected sample Generic Webhook Notifier configuration")
-	}
-	if cfg.Notifiers.Telegram == nil {
-		t.Fatalf("expected sample Telegram Notifier configuration")
-	}
-	if cfg.Notifiers.Feishu == nil {
-		t.Fatalf("expected sample Feishu Notifier configuration")
+	if len(cfg.Notifiers.Webhooks) != 0 || cfg.Notifiers.Telegram != nil || cfg.Notifiers.Feishu != nil {
+		t.Fatal("sample Notifiers must be disabled by default")
 	}
 
 	// Boot a real Broker backed by a temporary SQLite database using the sample config.
@@ -485,6 +478,3 @@ func TestDeploymentQuickstartReferencesBundleConsistently(t *testing.T) {
 		}
 	}
 }
-
-
-

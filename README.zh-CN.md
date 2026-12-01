@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-**Goatwarden** 是一款可自托管、带人工审批机制的密钥代理服务（**Broker**）与执行命令行工具（`goatwarden`），让 AI 编程/自动化 **Agent** 与开发者能够以临时、可审计的方式使用密钥执行命令——无需在磁盘上保留明文 `.env` 文件、无需向 Agent 暴露长期密钥库 Token，也避免密钥泄露进 LLM 上下文与日志。
+**Goatwarden** 是一款可自托管、带人工审批机制的密钥代理服务（**Broker**）与命令行工具（`goatwarden`）。AI 编程/自动化 **Agent** 与开发者可临时、可审计地使用密钥，无需保存明文 `.env` 文件，也不必给 Agent 发放 Secret Provider 的长期凭据。
 
 ## 核心特性
 
@@ -10,7 +10,7 @@
 - **默认拒绝（Deny-First）YAML 策略引擎**：自上而下首条匹配的 **Policy Rule**，未匹配则默认拒绝；支持按 Agent 名称/ID、标签（tags）、Secret Reference 通配符（`prod/*`、`prod/**`）、执行模式（`cli` / `api`）及可选 `command_regex` 精确限制命令形态，多密钥请求采用最严格优先聚合（`deny` > `require_approval` > `auto_approve`）。
 - **人工审批与多通道异步通知（Notifier）**：当 **Access Request** 进入 `pending` 状态时，Broker 异步分发通知至 **通用 JSON Webhook**（支持 HMAC-SHA256 签名）、**Telegram Bot** 以及 **飞书自定义机器人**（支持 HMAC 时间戳+密钥签名），附带完整命令上下文与 Web 审批链接；通知失败仅记录日志，绝不阻塞或影响请求。
 - **内置嵌入式 HTMX Web 界面**：HTML 模板、样式与 vendored HTMX 全部通过 `embed.FS` 编译进单一二进制文件（零外部 CDN、零 Node 构建链）。支持审批人 Token 登录（`HttpOnly; SameSite=Lax; Secure` 签名 Cookie）、CSRF 校验、防 IM 链接预览误触发（`GET` 永不修改状态）、实时轮询的 `/approvals` 队列、原子 CAS 审批以及可筛选的 `/audit` 审计视图。
-- **内存级环境变量注入与流式输出脱敏**：`goatwarden run` 仅将密钥注入子进程内存环境（退出即销毁），支持同名默认映射、显式重命名及 `gw://` 模板文件（`--env-file`），通过反向代理友好的 HTTP 长轮询（`?wait=20s`）等待审批，并实时流式扫描子进程 `stdout`/`stderr`，自动跨分片边界将长度 ≥ 6 的密钥原始值、URL 编码与 Base64 编码形式替换为 `[REDACTED]`（不提供 `--no-scrub` 绕过开关）。
+- **子进程环境变量注入与流式脱敏**：`goatwarden run` 将密钥传给目标进程环境，不写入 env 文件。支持同名映射、显式重命名及 `gw://` 模板（`--env-file`），通过 HTTP 长轮询（`?wait=20s`）等待审批，并在 `stdout`/`stderr` 中跨分片替换长度 ≥ 6 的密钥原始值、URL 编码与 Base64 编码。
 - **不可变审计日志（Audit Event）**：完整记录全生命周期事件（`agent.created`、`agent.revoked`、`request.created`、`request.auto_approved`、`request.approved`、`request.denied`、`request.expired`、`grant.redeemed`、`command.completed`），不含任何明文密钥，支持通过 `/v1/audit` 与 `/audit` 分页筛选查询。
 - **单静态二进制与内网隔离部署**：纯 Go 构建（`CGO_ENABLED=0`、Go 1.27+、`modernc.org/sqlite` + `ent`），附带多阶段 `Dockerfile`、内网隔离 `docker-compose.yml` 与双域名 `Caddyfile`。
 
@@ -28,6 +28,12 @@ flowchart LR
 - **Agent 永不直连 Secret Provider**：只有 Broker 在内网中持有 Secret Provider 凭据；Agent 仅通过逻辑 **Secret Reference**（`<namespace>/<KEY>`）访问密钥，完全隔离 Infisical 的 workspaceId、environment 和 secretPath。
 - **Access Request 与 Grant 分离建模**：当前 MVP 签发一次性 `one_shot` Grant，底层数据模型已为后续按时间窗口复用的 `lease` Grant 预留结构，升级无需重构表结构。
 
+## 安全边界
+
+- Broker 审核的是 Agent **声明的**命令或操作。`command_regex` 匹配的是以空格拼接的参数列表，并不验证实际运行的可执行文件、脚本内容或环境。只为可信的 Agent 和命令授权。
+- 输出脱敏只用于减少托管 `stdout`、`stderr` 上的意外披露，**不是沙箱**。目标进程及其后代能够读取注入的密钥；CLI 不限制文件和网络写入、同一操作系统账号下其他进程的访问，也无法覆盖任意输出变换。目标进程不继承 `GOATWARDEN_TOKEN` 和 `GOATWARDEN_APPROVER_TOKEN`；审批凭据也不应放在 Agent 自身的环境里。
+- Broker 不持久化从 Secret Provider 拉取的值；命令、申请理由、审批备注等提交的元数据可能写入 SQLite 或发往 Notifier，不要把密钥写进这些字段。吊销可阻止后续兑换，无法收回已交付的值。
+
 ## 快速开始
 
 ### 方式一：Docker Compose + Caddy 自托管部署（推荐）
@@ -38,11 +44,13 @@ flowchart LR
 # 1. 配置双域名及 Infisical/PostgreSQL 启动密钥
 cp .env.example .env
 
-# 2. 配置 Broker 审批人、Infisical Universal Auth 凭据、策略规则与通知通道
-cp deploy/goatwarden.example.yaml deploy/goatwarden.yaml
+# 2. 启动 Caddy 和 Infisical，在 Infisical 创建只读 Machine Identity
+docker compose up -d caddy
 
-# 3. 构建并启动 Caddy + Goatwarden Broker + Infisical OSS
-docker compose up -d --build
+# 3. 填好 Broker 配置（包括 Machine Identity），再启动 Broker
+cp deploy/goatwarden.example.yaml deploy/goatwarden.yaml
+# 编辑 deploy/goatwarden.yaml 后继续。
+docker compose up -d --build goatwarden
 
 # 4. 通过 Caddy 验证 Broker 健康状态
 curl -fsS https://<GOATWARDEN_DOMAIN>/healthz
@@ -65,7 +73,6 @@ server:
 database:
   path: "./goatwarden.db"
 web:
-  session_secret: "replace-with-32-byte-random-hex-secret"
   cookie_secure: false
 approvers:
   - id: "alice"
@@ -154,7 +161,7 @@ PGPASSWORD=gw://prod/MAIN_DB_PASS
 
 | 执行结果 | 退出码 | 行为说明 |
 | --- | --- | --- |
-| 目标命令执行完成 | 原样透传子进程退出码 | 子进程退出后立即销毁内存密钥，并尽力上报执行结果（`exit_code`、`duration_ms`，不上报输出文本）。 |
+| 目标命令执行完成 | 原样透传子进程退出码 | 尽力上报执行结果（`exit_code`、`duration_ms`，不上报输出文本）。 |
 | 策略拒绝或审批人拒绝 | `77` | 向 `stderr` 输出拒绝信息，不启动子进程。 |
 | 等待审批超时或请求过期 | `124` | 向 `stderr` 输出超时/过期提示并退出。 |
 

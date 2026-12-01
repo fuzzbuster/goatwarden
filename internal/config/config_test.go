@@ -73,6 +73,26 @@ approvers:
 	}
 }
 
+func TestParseYAMLConfigRejectsAmbiguousConfiguration(t *testing.T) {
+	for name, raw := range map[string]string{
+		"unknown field":  "web:\n  cookies_secure: false\n",
+		"extra document": "web: {}\n---\napprovers: []\n",
+		"shared approver token": `
+approvers:
+  - id: alice
+    token: shared-token
+  - id: bob
+    token: shared-token
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(raw)); err == nil {
+				t.Fatal("expected configuration to be rejected")
+			}
+		})
+	}
+}
+
 func TestParseYAMLConfigValidatesPolicyRules(t *testing.T) {
 	validYAML := `
 policy:

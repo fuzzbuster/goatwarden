@@ -1,7 +1,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"slices"
@@ -139,8 +141,13 @@ func Load(path string) (*Config, error) {
 // Parse unmarshals and validates Broker YAML configuration bytes, applying defaults.
 func Parse(data []byte) (*Config, error) {
 	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
 		return nil, fmt.Errorf("parse yaml config: %w", err)
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("config must contain a single YAML document")
 	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
@@ -251,14 +258,22 @@ func (c *Config) Validate() error {
 	if c.Web.SessionTTL < 0 {
 		return fmt.Errorf("web.session_ttl (%s) must be positive", c.Web.SessionTTL)
 	}
+	if strings.TrimSpace(c.Web.SessionSecret) == "replace-with-32-byte-random-hex-session-secret" {
+		return fmt.Errorf("web.session_secret must not use the example value")
+	}
 	seenApprovers := make(map[string]struct{}, len(c.Approvers))
+	seenTokens := make(map[string]struct{}, len(c.Approvers))
 	for i, a := range c.Approvers {
 		if a.ID == "" {
 			return fmt.Errorf("approvers[%d].id must not be empty", i)
 		}
-		if a.Token == "" {
-			return fmt.Errorf("approvers[%d].token must not be empty", i)
+		if a.Token == "" || strings.TrimSpace(a.Token) != a.Token || a.Token == "replace-with-strong-random-approver-token" {
+			return fmt.Errorf("approvers[%d].token must be set to a non-example value without surrounding whitespace", i)
 		}
+		if _, dup := seenTokens[a.Token]; dup {
+			return fmt.Errorf("approvers[%d].token must not be shared by multiple Approvers", i)
+		}
+		seenTokens[a.Token] = struct{}{}
 		if _, dup := seenApprovers[a.ID]; dup {
 			return fmt.Errorf("duplicate approver id %q", a.ID)
 		}
@@ -355,11 +370,11 @@ func (c *Config) validateProvider() error {
 		if err := validateHTTPURL(c.Provider.Infisical.BaseURL, "provider.infisical.base_url"); err != nil {
 			return err
 		}
-		if strings.TrimSpace(c.Provider.Infisical.ClientID) == "" {
-			return fmt.Errorf("provider.infisical.client_id must not be empty")
+		if id := strings.TrimSpace(c.Provider.Infisical.ClientID); id == "" || id == "replace-with-infisical-universal-auth-client-id" {
+			return fmt.Errorf("provider.infisical.client_id must be set to a non-example value")
 		}
-		if strings.TrimSpace(c.Provider.Infisical.ClientSecret) == "" {
-			return fmt.Errorf("provider.infisical.client_secret must not be empty")
+		if secret := strings.TrimSpace(c.Provider.Infisical.ClientSecret); secret == "" || secret == "replace-with-infisical-universal-auth-client-secret" {
+			return fmt.Errorf("provider.infisical.client_secret must be set to a non-example value")
 		}
 		if len(c.Provider.Namespaces) == 0 {
 			return fmt.Errorf("provider.namespaces must define at least one namespace for infisical provider")
@@ -368,8 +383,8 @@ func (c *Config) validateProvider() error {
 			if err := provider.ValidateNamespaceName(name); err != nil {
 				return fmt.Errorf("provider.namespaces[%q]: %w", name, err)
 			}
-			if strings.TrimSpace(ns.WorkspaceID) == "" {
-				return fmt.Errorf("provider.namespaces[%q].workspace_id must not be empty", name)
+			if id := strings.TrimSpace(ns.WorkspaceID); id == "" || id == "00000000-0000-0000-0000-000000000000" {
+				return fmt.Errorf("provider.namespaces[%q].workspace_id must be set to a non-example value", name)
 			}
 			if strings.TrimSpace(ns.Environment) == "" {
 				return fmt.Errorf("provider.namespaces[%q].environment must not be empty", name)

@@ -121,34 +121,32 @@ policy:
       effect: "require_approval"
 
 # Outbound Notifiers alert Approvers asynchronously whenever an Access Request enters pending.
-# Remove or comment out any Notifier channel you do not use.
+# Uncomment and configure only the channels you use.
 # Note: When running under Docker Compose, outbound SaaS Notifiers (Telegram, Feishu,
 # external Webhooks) require uncommenting the egress network on the goatwarden service.
 notifiers:
   timeout: 5s
 
   # Generic JSON Webhook Notifier (optionally signed via X-Goatwarden-Signature-256).
-  webhooks:
-    - name: "ops-webhook"
-      url: "https://hooks.example.com/goatwarden"
-      secret: "replace-with-webhook-hmac-secret"
-      headers:
-        X-Source: "goatwarden-broker"
-      timeout: 5s
+  # webhooks:
+  #   - name: "ops-webhook"
+  #     url: "https://hooks.example.com/goatwarden"
+  #     secret: "replace-with-webhook-hmac-secret"
+  #     headers:
+  #       X-Source: "goatwarden-broker"
+  #     timeout: 5s
 
   # Telegram Notifier via Telegram Bot API sendMessage.
-  telegram:
-    name: "telegram-approvers"
-    bot_token: "123456789:replace-with-telegram-bot-token"
-    chat_id: "-1001234567890"
-    chat_ids:
-      - "-1001234567890"
-    api_base_url: "https://api.telegram.org"
-    timeout: 5s
+  # telegram:
+  #   name: "telegram-approvers"
+  #   bot_token: "123456789:replace-with-telegram-bot-token"
+  #   chat_ids:
+  #     - "-1001234567890"
+  #   timeout: 5s
 
   # Feishu custom bot webhook Notifier (supports optional HMAC-SHA256 secret signing).
-  feishu:
-    name: "feishu-approvers"
-    webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/replace-with-hook-id"
-    secret: "replace-with-feishu-signing-secret"
-    timeout: 5s
+  # feishu:
+  #   name: "feishu-approvers"
+  #   webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/replace-with-hook-id"
+  #   secret: "replace-with-feishu-signing-secret"
+  #   timeout: 5s

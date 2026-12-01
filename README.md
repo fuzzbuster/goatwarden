@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Goatwarden** is a self-hosted, approval-gated secret **Broker** and execution CLI (`goatwarden`) that lets AI coding/automation **Agents** and developers run commands with ephemeral, audited secrets—without exposing plaintext `.env` files on disk, long-lived secret-manager tokens, or raw secret values in LLM transcripts.
+**Goatwarden** is a self-hosted, approval-gated secret **Broker** and execution CLI (`goatwarden`) for AI coding/automation **Agents** and developers. It provides temporary, audited access to secrets without requiring plaintext `.env` files or giving Agents long-lived Secret Provider credentials.
 
 ## Key Features
 
@@ -10,7 +10,7 @@ English | [简体中文](README.zh-CN.md)
 - **Deny-First YAML Policy Engine**: Top-to-bottom first-match **Policy Rules** with default-deny fallback, matching Agent identity/tags, Secret Reference globs (`prod/*`, `prod/**`), execution mode (`cli` vs `api`), optional `command_regex`, and deny-first multi-secret aggregation.
 - **Human-in-the-Loop Approval & Outbound Notifiers**: Pending **Access Requests** trigger non-blocking asynchronous alerts over **Generic JSON Webhook** (HMAC-SHA256), **Telegram Bot**, and **Feishu** (HMAC timestamp+secret signing) with direct links to the Web approval page.
 - **Built-in HTMX Web UI**: Embedded via `embed.FS` (zero CDN dependencies, zero Node build step) with Approver token sign-in (`HttpOnly; SameSite=Lax; Secure` signed cookies), CSRF protection, link-preview-safe `GET` inspection, live-polling `/approvals`, atomic CAS approve/deny, and filterable `/audit` views.
-- **Ephemeral Memory Injection & Output Scrubbing**: `goatwarden run` injects secrets strictly into child process memory (discarded on exit), supports same-name, rename, and `gw://` `--env-file` templates, waits over proxy-friendly HTTP long-polling (`?wait=20s`), and stream-scrubs raw, URL-encoded, and Base64-encoded secrets (length ≥ 6) across chunk boundaries from child `stdout`/`stderr` with no `--no-scrub` bypass.
+- **Child Environment Injection & Output Scrubbing**: `goatwarden run` passes secrets to the target process environment without writing an env file, supports same-name, rename, and `gw://` `--env-file` templates, waits via HTTP long-polling (`?wait=20s`), and scrubs raw, URL-encoded, and Base64-encoded secrets (length ≥ 6) across chunk boundaries from child `stdout`/`stderr`.
 - **Immutable Audit Trail**: Every lifecycle event (`agent.created`, `agent.revoked`, `request.created`, `request.auto_approved`, `request.approved`, `request.denied`, `request.expired`, `grant.redeemed`, `command.completed`) is recorded in SQLite with zero plaintext secrets and queryable via `/v1/audit` and `/audit`.
 - **Single Static Binary & Isolated Deployment**: Pure Go (`CGO_ENABLED=0`, Go 1.27+, `modernc.org/sqlite` + `ent`) with a reference multi-stage `Dockerfile`, internal-network `docker-compose.yml`, and dual-domain `Caddyfile`.
 
@@ -28,6 +28,12 @@ flowchart LR
 - **Agents never talk to the Secret Provider**: Only the Broker holds Secret Provider credentials on the internal network. Agents reference logical **Secret References** (`<namespace>/<KEY>`), keeping Infisical workspace IDs, environments, and paths hidden.
 - **Separate Access Requests & Grants**: Modeling `AccessRequest` and `Grant` separately enables single-use `one_shot` Grants today and time-bounded reusable `lease` Grants later without schema rewrites.
 
+## Security Model
+
+- The Broker checks the **declared** command or action. `command_regex` matches a space-joined CLI argument list; it does not attest to which executable, script contents, or environment will be used. Only approve commands and Agents you trust.
+- Output scrubbing reduces accidental disclosure on the managed `stdout` and `stderr` streams; it is **not a sandbox**. The child and its descendants can read injected secrets. The CLI does not control file/network writes, other processes with access to the same OS account, or arbitrary output transformations. Child commands do not inherit `GOATWARDEN_TOKEN` or `GOATWARDEN_APPROVER_TOKEN`; keep Approver credentials outside the Agent's own environment as well.
+- Provider values are not persisted by the Broker. Commands, reasons, decision notes, and other supplied metadata can appear in SQLite or Notifiers: never put secret values there. Revocation prevents subsequent redemption; it cannot recall values already delivered.
+
 ## Quick Start
 
 ### Option 1: Docker Compose + Caddy (Recommended for Self-Hosting)
@@ -38,11 +44,13 @@ See [docs/deployment.md](docs/deployment.md) for the complete self-hosted deploy
 # 1. Configure domains and Infisical/PostgreSQL bootstrap secrets
 cp .env.example .env
 
-# 2. Configure Broker Approvers, Infisical Universal Auth, Policy Rules, and Notifiers
-cp deploy/goatwarden.example.yaml deploy/goatwarden.yaml
+# 2. Start Caddy and Infisical; create the read-only Machine Identity in Infisical
+docker compose up -d caddy
 
-# 3. Build and start Caddy + Goatwarden Broker + Infisical OSS
-docker compose up -d --build
+# 3. Fill in the Broker configuration (including the Machine Identity), then start the Broker
+cp deploy/goatwarden.example.yaml deploy/goatwarden.yaml
+# Edit deploy/goatwarden.yaml before continuing.
+docker compose up -d --build goatwarden
 
 # 4. Verify Broker health through Caddy
 curl -fsS https://<GOATWARDEN_DOMAIN>/healthz
@@ -65,7 +73,6 @@ server:
 database:
   path: "./goatwarden.db"
 web:
-  session_secret: "replace-with-32-byte-random-hex-secret"
   cookie_secure: false
 approvers:
   - id: "alice"

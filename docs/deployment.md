@@ -33,9 +33,17 @@ cp .env.example .env
 #   POSTGRES_PASSWORD=$(openssl rand -hex 24)
 ```
 
-### 2. Configure the Goatwarden Broker
+### 2. Start Caddy and Bootstrap Infisical
 
-Copy the sample Broker YAML config and replace placeholder tokens, Infisical Universal Auth credentials, and Policy Rules:
+```sh
+docker compose up -d caddy
+```
+
+This starts Caddy, Infisical, PostgreSQL, and Redis without starting the Broker. Open `https://<INFISICAL_DOMAIN>` to finish Infisical setup and create a read-only **Universal Auth** Machine Identity scoped to the secret locations the Broker needs. Restrict Infisical management access to trusted networks before exposing a fresh instance; the reference Caddyfile includes a CIDR example.
+
+### 3. Configure and Start the Goatwarden Broker
+
+Copy the sample Broker YAML config and replace the placeholder credentials and example Policy Rules. The Broker rejects placeholder credentials and unknown YAML keys at startup.
 
 ```sh
 cp deploy/goatwarden.example.yaml deploy/goatwarden.yaml
@@ -47,21 +55,14 @@ Key fields to update in `deploy/goatwarden.yaml`:
 - `web.session_secret`: 32+ random bytes (`openssl rand -hex 32`).
 - `approvers`: strong random Approver token(s) (`openssl rand -hex 32`).
 - `provider.infisical`: keep `base_url: "http://infisical:8080"`; set `client_id`, `client_secret`, and `provider.namespaces` after creating a read-only Machine Identity in Infisical.
-- `notifiers`: keep only the Notifier channels you use (Generic Webhook, Telegram, Feishu) and remove or comment out unused entries.
+- `notifiers`: Notifiers are disabled in the sample. Uncomment and configure only the channels you use.
 
 > **Outbound SaaS Notifiers**: By default `goatwarden` attaches solely to the `internal` (`internal: true`) network. If you enable external SaaS Notifiers (Telegram, Feishu, or external Webhooks), uncomment `- edge` under `services.goatwarden.networks` in `docker-compose.yml` so the Broker can initiate outbound HTTPS requests while still exposing zero host ports.
 
-### 3. Build and Start the Stack
+After entering the Machine Identity's `client_id`, `client_secret`, and workspace IDs, build and start the Broker:
 
 ```sh
-docker compose up -d --build
-```
-
-1. Open `https://<INFISICAL_DOMAIN>` to finish Infisical OSS setup and create a read-only **Universal Auth** Machine Identity scoped to the secret locations mapped in `provider.namespaces`.
-2. Paste the Machine Identity `client_id`, `client_secret`, and workspace IDs into `deploy/goatwarden.yaml`, then reload the Broker:
-
-```sh
-docker compose restart goatwarden
+docker compose up -d --build goatwarden
 ```
 
 ### 4. Verify Health & Issue an Agent API Key
@@ -101,6 +102,8 @@ export GOATWARDEN_TOKEN="<AGENT_API_KEY>"
 ```
 
 Sign in at `https://<GOATWARDEN_DOMAIN>/login` with your Approver token to review pending Access Requests (`/approvals`) and inspect Audit Events (`/audit`).
+
+`/healthz` only checks that the Broker is serving HTTP. Use `goatwarden list` and a harmless `goatwarden run` against a non-production Secret Reference to verify that Universal Auth, Policy Rules, and redemption work together. A provider fetch failure does not consume the Grant; the Agent can retry before expiry. After the Broker commits a redemption, a lost HTTP response does not restore the Grant; submit a new Access Request if the values were not received.
 
 ## Hardening Approver & Admin Routes
 

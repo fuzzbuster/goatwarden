@@ -50,8 +50,6 @@
 	# }
 	# respond @approver_restricted 403
 
-	# Flush responses promptly for 20s Agent long-polling requests (/v1/requests/{id}?wait=20s).
-	reverse_proxy goatwarden:8080 {
-		flush_interval -1
-	}
+	# Long polls return one JSON response. Keep normal proxy cancellation on disconnect.
+	reverse_proxy goatwarden:8080
 }

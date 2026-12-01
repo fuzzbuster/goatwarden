@@ -25,7 +25,6 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
-      - goatwarden
       - infisical
     networks:
       - edge
