@@ -1,0 +1,57 @@
+# Reference dual-domain Caddyfile for Goatwarden Broker + Infisical OSS.
+#
+# Dual-domain traffic separation:
+# 1. {$INFISICAL_DOMAIN} transparently reverse-proxies human management traffic
+#    directly to Infisical OSS with zero Goatwarden interception.
+# 2. {$GOATWARDEN_DOMAIN} terminates HTTPS for the Goatwarden Broker (Agent REST API,
+#    Approver Admin REST API, and embedded HTMX Web UI).
+
+# -----------------------------------------------------------------------------
+# Domain 1: Infisical OSS (human secret management UI/API, non-intercepted)
+# -----------------------------------------------------------------------------
+{$INFISICAL_DOMAIN:secrets.example.com} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# Optional: Restrict Infisical management access to private LAN / Tailscale CIDRs.
+	# @infisical_blocked {
+	# 	not remote_ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10
+	# }
+	# respond @infisical_blocked 403
+
+	reverse_proxy infisical:8080
+}
+
+# -----------------------------------------------------------------------------
+# Domain 2: Goatwarden Broker (Agent API + Approver Web UI + Admin REST API)
+# -----------------------------------------------------------------------------
+{$GOATWARDEN_DOMAIN:gw.example.com} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# Ready-to-enable CIDR restriction for Approver & Admin routes:
+	# Uncomment the block below to restrict /v1/admin/*, /v1/approvals/*, /v1/audit*,
+	# /approvals/*, /audit, and Web login routes to private LAN (RFC1918) and
+	# Tailscale (100.64.0.0/10) CIDRs while keeping Agent endpoints (/v1/secrets,
+	# /v1/requests/*) reachable from your Agents.
+	#
+	# @approver_restricted {
+	# 	path /v1/admin/* /v1/approvals /v1/approvals/* /v1/audit /v1/audit/* /approvals /approvals/* /audit /audit/* /login /logout
+	# 	not remote_ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10
+	# }
+	# respond @approver_restricted 403
+
+	# Flush responses promptly for 20s Agent long-polling requests (/v1/requests/{id}?wait=20s).
+	reverse_proxy goatwarden:8080 {
+		flush_interval -1
+	}
+}
