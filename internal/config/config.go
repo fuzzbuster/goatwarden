@@ -3,8 +3,11 @@ package config
 import (
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/policy"
 	"gopkg.in/yaml.v3"
 )
 
@@ -120,6 +123,48 @@ func (c *Config) ApplyDefaults() {
 	}
 }
 
+// ConfiguredNamespaces returns the sorted, deduplicated list of logical Namespaces
+// configured under provider.namespaces (plus provider.static for the memory provider).
+func (p ProviderConfig) ConfiguredNamespaces() []string {
+	seen := make(map[string]struct{}, len(p.Namespaces)+len(p.Static))
+	for ns := range p.Namespaces {
+		if trimmed := strings.TrimSpace(ns); trimmed != "" {
+			seen[trimmed] = struct{}{}
+		}
+	}
+	providerType := strings.ToLower(strings.TrimSpace(p.Type))
+	if providerType == "" || providerType == "memory" {
+		for ns := range p.Static {
+			if trimmed := strings.TrimSpace(ns); trimmed != "" {
+				seen[trimmed] = struct{}{}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for ns := range seen {
+		out = append(out, ns)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// BuildEngine compiles the configured Policy Rules into a Policy Engine.
+func (p PolicyConfig) BuildEngine() (*policy.Engine, error) {
+	rules := make([]policy.Rule, 0, len(p.Rules))
+	for _, r := range p.Rules {
+		rules = append(rules, policy.Rule{
+			Name:         r.Name,
+			Agents:       r.Agents,
+			AgentTags:    r.AgentTags,
+			SecretRefs:   r.SecretRefs,
+			Modes:        r.Modes,
+			CommandRegex: r.CommandRegex,
+			Effect:       policy.Decision(r.Effect),
+		})
+	}
+	return policy.NewEngine(rules)
+}
+
 // Validate checks required Broker configuration invariants.
 func (c *Config) Validate() error {
 	if c.Server.RequestDefaultTTL > c.Server.RequestMaxTTL {
@@ -138,6 +183,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate approver id %q", a.ID)
 		}
 		seenApprovers[a.ID] = struct{}{}
+	}
+	if _, err := c.Policy.BuildEngine(); err != nil {
+		return err
 	}
 	return nil
 }

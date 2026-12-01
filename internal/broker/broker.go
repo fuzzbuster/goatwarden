@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/goatwarden/goatwarden/internal/clock"
@@ -20,6 +22,7 @@ type Options struct {
 	DB                *ent.Client
 	Provider          provider.SecretProvider
 	Policy            policy.Evaluator
+	Namespaces        []string
 	Clock             clock.Clock
 	Logger            *slog.Logger
 	Approvers         []config.ApproverConfig
@@ -35,6 +38,7 @@ type Broker struct {
 	db                *ent.Client
 	provider          provider.SecretProvider
 	policy            policy.Evaluator
+	namespaces        []string
 	clock             clock.Clock
 	logger            *slog.Logger
 	approvers         []approverEntry
@@ -57,7 +61,7 @@ func New(opts Options) (*Broker, error) {
 		return nil, fmt.Errorf("broker requires non-nil SecretProvider")
 	}
 	if opts.Policy == nil {
-		opts.Policy = policy.AutoApproveEvaluator{}
+		opts.Policy = policy.NewDefaultDenyEngine()
 	}
 	if opts.Clock == nil {
 		opts.Clock = clock.RealClock{}
@@ -74,6 +78,8 @@ func New(opts Options) (*Broker, error) {
 	if opts.GrantTTL <= 0 {
 		opts.GrantTTL = 60 * time.Second
 	}
+
+	namespaces := normalizeNamespaces(opts.Namespaces)
 
 	approvers := make([]approverEntry, 0, len(opts.Approvers))
 	for _, a := range opts.Approvers {
@@ -95,6 +101,7 @@ func New(opts Options) (*Broker, error) {
 		db:                opts.DB,
 		provider:          opts.Provider,
 		policy:            opts.Policy,
+		namespaces:        namespaces,
 		clock:             opts.Clock,
 		logger:            opts.Logger,
 		approvers:         approvers,
@@ -118,6 +125,7 @@ func (b *Broker) registerRoutes() {
 	admin.POST("/agents/:id/revoke", b.handleRevokeAgent)
 
 	agentAPI := b.echo.Group("/v1", b.requireAgent)
+	agentAPI.GET("/secrets", b.handleListSecrets)
 	agentAPI.POST("/requests", b.handleCreateRequest)
 	agentAPI.POST("/requests/:id/redeem", b.handleRedeemRequest)
 }
@@ -134,4 +142,24 @@ func (b *Broker) Echo() *echo.Echo {
 
 func writeError(c echo.Context, status int, code, message string) error {
 	return c.JSON(status, apiError{Error: code, Message: message})
+}
+
+func normalizeNamespaces(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, ns := range raw {
+		trimmed := strings.TrimSpace(ns)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; !exists {
+			seen[trimmed] = struct{}{}
+			out = append(out, trimmed)
+		}
+	}
+	slices.Sort(out)
+	return out
 }

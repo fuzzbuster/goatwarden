@@ -72,3 +72,131 @@ approvers:
 		t.Fatalf("expected error for duplicate approver id")
 	}
 }
+
+func TestParseYAMLConfigValidatesPolicyRules(t *testing.T) {
+	validYAML := `
+policy:
+  rules:
+    - name: "allow-dev"
+      agent_tags: ["dev"]
+      secret_refs: ["dev/*"]
+      modes: ["cli", "api"]
+      effect: "auto_approve"
+    - name: "prod-psql"
+      agents: ["ops-agent"]
+      secret_refs: ["prod/**"]
+      modes: ["cli"]
+      command_regex: "^psql\\b"
+      effect: "require_approval"
+`
+	cfg, err := config.Parse([]byte(validYAML))
+	if err != nil {
+		t.Fatalf("expected valid policy config to parse, got error: %v", err)
+	}
+	if _, err := cfg.Policy.BuildEngine(); err != nil {
+		t.Fatalf("expected BuildEngine to succeed, got error: %v", err)
+	}
+
+	invalidCases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "invalid effect",
+			yaml: `
+policy:
+  rules:
+    - name: "bad-effect"
+      secret_refs: ["dev/*"]
+      effect: "allow"
+`,
+		},
+		{
+			name: "empty secret_refs",
+			yaml: `
+policy:
+  rules:
+    - name: "missing-refs"
+      effect: "auto_approve"
+`,
+		},
+		{
+			name: "invalid glob pattern",
+			yaml: `
+policy:
+  rules:
+    - name: "bad-glob"
+      secret_refs: ["prod/[unclosed"]
+      effect: "deny"
+`,
+		},
+		{
+			name: "invalid mode",
+			yaml: `
+policy:
+  rules:
+    - name: "bad-mode"
+      secret_refs: ["dev/*"]
+      modes: ["ssh"]
+      effect: "auto_approve"
+`,
+		},
+		{
+			name: "invalid command_regex",
+			yaml: `
+policy:
+  rules:
+    - name: "bad-regex"
+      secret_refs: ["prod/*"]
+      modes: ["cli"]
+      command_regex: "[invalid("
+      effect: "require_approval"
+`,
+		},
+		{
+			name: "command_regex with api-only mode",
+			yaml: `
+policy:
+  rules:
+    - name: "regex-on-api-only"
+      secret_refs: ["prod/*"]
+      modes: ["api"]
+      command_regex: "^psql"
+      effect: "require_approval"
+`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(tc.yaml)); err == nil {
+				t.Fatalf("expected config.Parse error for case %q, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestConfiguredNamespacesCollectsAndSortsNamespaces(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+provider:
+  type: "memory"
+  namespaces:
+    prod/billing:
+      workspace_id: "ws-1"
+      environment: "prod"
+      secret_path: "/billing"
+  static:
+    dev:
+      REDIS_URL: "redis://dev"
+    prod/billing:
+      STRIPE_API_KEY: "sk_test"
+`))
+	if err != nil {
+		t.Fatalf("parse config: %v", err)
+	}
+	got := cfg.Provider.ConfiguredNamespaces()
+	want := []string{"dev", "prod/billing"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("expected configured namespaces %v, got %v", want, got)
+	}
+}
