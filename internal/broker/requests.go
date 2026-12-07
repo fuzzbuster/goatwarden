@@ -4,28 +4,39 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/goatwarden/goatwarden/internal/ent"
-	"github.com/goatwarden/goatwarden/internal/ent/accessrequest"
-	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
-	"github.com/goatwarden/goatwarden/internal/ent/grant"
 	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
+	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/google/uuid"
-	"github.com/labstack/echo/v4"
 )
 
-type createAccessRequestBody struct {
-	SecretRefs []string `json:"secret_refs"`
-	Mode       string   `json:"mode"`
-	Command    []string `json:"command"`
-	Action     string   `json:"action"`
-	Reason     string   `json:"reason"`
-	TTLSeconds int      `json:"ttl_seconds"`
+// CreateRequestInput holds validated or raw inputs for submitting a new Access Request.
+type CreateRequestInput struct {
+	SecretRefs []string
+	Mode       string
+	Command    []string
+	Action     string
+	Reason     string
+	TTLSeconds int
+	ClientIP   string
+}
+
+// CompleteRequestInput reports execution outcome for an approved or consumed Access Request.
+type CompleteRequestInput struct {
+	ExitCode   *int
+	DurationMS *int64
+	ClientIP   string
+}
+
+// CompleteRequestResult confirms recording of a command.completed Audit Event.
+type CompleteRequestResult struct {
+	Status     string `json:"status"`
+	RequestID  string `json:"request_id"`
+	ExitCode   int    `json:"exit_code"`
+	DurationMS int64  `json:"duration_ms"`
 }
 
 // GrantSummary is the non-secret public view of a Grant attached to an Access Request.
@@ -62,55 +73,51 @@ type AccessRequestView struct {
 	Grant        *GrantSummary `json:"grant,omitempty"`
 }
 
-func (b *Broker) handleCreateRequest(c echo.Context) error {
-	ag := agentFromContext(c)
-	var req createAccessRequestBody
-	if err := c.Bind(&req); err != nil {
-		return writeError(c, http.StatusBadRequest, "invalid_request", "invalid json payload")
+// CreateRequest evaluates Policy Rules for an Agent's Access Request, persists
+// the request (and an immediate one_shot Grant if auto-approved), writes Audit
+// Events, and triggers asynchronous pending notifications when approval is needed.
+func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input CreateRequestInput) (*AccessRequestView, error) {
+	if err := validateCreateRequestInput(&input); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 
-	if err := validateCreateAccessRequest(&req); err != nil {
-		return writeError(c, http.StatusBadRequest, "invalid_request", err.Error())
-	}
-
-	ctx := c.Request().Context()
-	now := b.clock.Now().UTC()
-	clientIP := c.RealIP()
-
-	ttl := b.requestDefaultTTL
-	if req.TTLSeconds > 0 {
-		ttl = time.Duration(req.TTLSeconds) * time.Second
-		if ttl > b.requestMaxTTL {
-			ttl = b.requestMaxTTL
+	now := s.clock.Now().UTC()
+	ttl := s.requestDefaultTTL
+	if input.TTLSeconds > 0 {
+		ttl = time.Duration(input.TTLSeconds) * time.Second
+		if ttl > s.requestMaxTTL {
+			ttl = s.requestMaxTTL
 		}
 	}
 	expiresAt := now.Add(ttl)
 
-	decision := b.policy.Evaluate(policy.EvalInput{
+	decision := s.policy.Evaluate(policy.EvalInput{
 		Agent: policy.AgentContext{
 			ID:   ag.ID,
 			Name: ag.Name,
 			Tags: ag.Tags,
 		},
-		SecretRefs: req.SecretRefs,
-		Mode:       req.Mode,
-		Command:    req.Command,
-		Action:     req.Action,
+		SecretRefs: input.SecretRefs,
+		Mode:       input.Mode,
+		Command:    input.Command,
+		Action:     input.Action,
 	})
 
-	cmdOrAction := formatCommandOrAction(req.Mode, req.Command, req.Action)
+	cmdOrAction := formatCommandOrAction(input.Mode, input.Command, input.Action)
 	var reasonPtr *string
-	if r := strings.TrimSpace(req.Reason); r != "" {
+	if r := strings.TrimSpace(input.Reason); r != "" {
 		reasonPtr = &r
 	}
+	clientIP := input.ClientIP
 
 	if decision == policy.DecisionDeny {
 		decisionStr := string(policy.DecisionDeny)
-		if err := createAuditEvent(ctx, b.db.AuditEvent, auditRecord{
+		if _, err := s.store.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+			ID:              uuid.NewString(),
 			EventType:       AuditEventRequestDenied,
-			ActorType:       auditevent.ActorTypeSystem,
+			ActorType:       store.AuditActorTypeSystem,
 			ActorID:         "policy",
-			SecretRefs:      req.SecretRefs,
+			SecretRefs:      input.SecretRefs,
 			CommandOrAction: &cmdOrAction,
 			Reason:          reasonPtr,
 			Decision:        &decisionStr,
@@ -121,102 +128,57 @@ func (b *Broker) handleCreateRequest(c echo.Context) error {
 			},
 			CreatedAt: now,
 		}); err != nil {
-			b.logger.Error("record request.denied audit event failed", "error", err)
+			s.logger.Error("record request.denied audit event failed", "error", err)
 		}
-		return writeError(c, http.StatusForbidden, "policy_denied", "access request denied by policy")
+		return nil, ErrPolicyDenied
 	}
 
-	tx, err := b.db.Tx(ctx)
-	if err != nil {
-		b.logger.Error("begin transaction failed", "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "database error")
-	}
-	defer func() { _ = tx.Rollback() }()
+	var (
+		createdAR    *store.AccessRequest
+		createdGrant *store.Grant
+	)
+	err := s.store.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
+		reqID := uuid.NewString()
+		params := store.CreateAccessRequestParams{
+			ID:         reqID,
+			AgentID:    ag.ID,
+			SecretRefs: input.SecretRefs,
+			Mode:       store.AccessRequestMode(input.Mode),
+			Command:    input.Command,
+			Reason:     reasonPtr,
+			ClientIP:   clientIP,
+			ExpiresAt:  expiresAt,
+			CreatedAt:  now,
+		}
+		if input.Action != "" {
+			act := input.Action
+			params.Action = &act
+		}
+		if decision == policy.DecisionAutoApprove {
+			sysApprover := "system:policy"
+			decidedAt := now
+			params.Status = store.AccessRequestStatusApproved
+			params.ApproverID = &sysApprover
+			params.DecidedAt = &decidedAt
+		} else {
+			params.Status = store.AccessRequestStatusPending
+		}
 
-	reqID := uuid.NewString()
-	arBuilder := tx.AccessRequest.Create().
-		SetID(reqID).
-		SetAgentID(ag.ID).
-		SetSecretRefs(req.SecretRefs).
-		SetMode(accessrequest.Mode(req.Mode)).
-		SetClientIP(clientIP).
-		SetExpiresAt(expiresAt).
-		SetCreatedAt(now)
-
-	if len(req.Command) > 0 {
-		arBuilder.SetCommand(req.Command)
-	}
-	if req.Action != "" {
-		arBuilder.SetAction(req.Action)
-	}
-	if reasonPtr != nil {
-		arBuilder.SetReason(*reasonPtr)
-	}
-
-	if decision == policy.DecisionAutoApprove {
-		arBuilder.
-			SetStatus(accessrequest.StatusApproved).
-			SetApproverID("system:policy").
-			SetDecidedAt(now)
-	} else {
-		arBuilder.SetStatus(accessrequest.StatusPending)
-	}
-
-	ar, err := arBuilder.Save(ctx)
-	if err != nil {
-		b.logger.Error("create access request failed", "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to create access request")
-	}
-
-	if err := createAuditEvent(ctx, tx.AuditEvent, auditRecord{
-		EventType:       AuditEventRequestCreated,
-		ActorType:       auditevent.ActorTypeAgent,
-		ActorID:         ag.ID,
-		RequestID:       &ar.ID,
-		SecretRefs:      ar.SecretRefs,
-		CommandOrAction: &cmdOrAction,
-		Reason:          reasonPtr,
-		ClientIP:        &clientIP,
-		Metadata: map[string]any{
-			"agent_id":   ag.ID,
-			"agent_name": ag.Name,
-		},
-		CreatedAt: now,
-	}); err != nil {
-		b.logger.Error("record request.created audit event failed", "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to write audit event")
-	}
-
-	var createdGrant *ent.Grant
-	if decision == policy.DecisionAutoApprove {
-		grantID := uuid.NewString()
-		createdGrant, err = tx.Grant.Create().
-			SetID(grantID).
-			SetRequestID(ar.ID).
-			SetAgentID(ag.ID).
-			SetMode(grant.ModeOneShot).
-			SetScopeSecretRefs(ar.SecretRefs).
-			SetMaxUses(1).
-			SetRemainingUses(1).
-			SetExpiresAt(now.Add(b.grantTTL)).
-			SetCreatedAt(now).
-			Save(ctx)
+		ar, err := tx.CreateAccessRequest(ctx, params)
 		if err != nil {
-			b.logger.Error("create one_shot grant failed", "error", err)
-			return writeError(c, http.StatusInternalServerError, "internal_error", "failed to issue grant")
+			return fmt.Errorf("create access request: %w", err)
 		}
+		createdAR = ar
 
-		decisionStr := string(policy.DecisionAutoApprove)
-		if err := createAuditEvent(ctx, tx.AuditEvent, auditRecord{
-			EventType:       AuditEventRequestAutoApproved,
-			ActorType:       auditevent.ActorTypeSystem,
-			ActorID:         "policy",
+		if _, err := tx.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+			ID:              uuid.NewString(),
+			EventType:       AuditEventRequestCreated,
+			ActorType:       store.AuditActorTypeAgent,
+			ActorID:         ag.ID,
 			RequestID:       &ar.ID,
-			GrantID:         &createdGrant.ID,
 			SecretRefs:      ar.SecretRefs,
 			CommandOrAction: &cmdOrAction,
 			Reason:          reasonPtr,
-			Decision:        &decisionStr,
 			ClientIP:        &clientIP,
 			Metadata: map[string]any{
 				"agent_id":   ag.ID,
@@ -224,71 +186,106 @@ func (b *Broker) handleCreateRequest(c echo.Context) error {
 			},
 			CreatedAt: now,
 		}); err != nil {
-			b.logger.Error("record request.auto_approved audit event failed", "error", err)
-			return writeError(c, http.StatusInternalServerError, "internal_error", "failed to write audit event")
+			return fmt.Errorf("record request.created audit event: %w", err)
 		}
+
+		if decision == policy.DecisionAutoApprove {
+			g, err := tx.CreateGrant(ctx, store.CreateGrantParams{
+				ID:              uuid.NewString(),
+				RequestID:       ar.ID,
+				AgentID:         ag.ID,
+				Mode:            store.GrantModeOneShot,
+				ScopeSecretRefs: ar.SecretRefs,
+				MaxUses:         1,
+				RemainingUses:   1,
+				ExpiresAt:       now.Add(s.grantTTL),
+				CreatedAt:       now,
+			})
+			if err != nil {
+				return fmt.Errorf("create one_shot grant: %w", err)
+			}
+			createdGrant = g
+
+			decisionStr := string(policy.DecisionAutoApprove)
+			if _, err := tx.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+				ID:              uuid.NewString(),
+				EventType:       AuditEventRequestAutoApproved,
+				ActorType:       store.AuditActorTypeSystem,
+				ActorID:         "policy",
+				RequestID:       &ar.ID,
+				GrantID:         &g.ID,
+				SecretRefs:      ar.SecretRefs,
+				CommandOrAction: &cmdOrAction,
+				Reason:          reasonPtr,
+				Decision:        &decisionStr,
+				ClientIP:        &clientIP,
+				Metadata: map[string]any{
+					"agent_id":   ag.ID,
+					"agent_name": ag.Name,
+				},
+				CreatedAt: now,
+			}); err != nil {
+				return fmt.Errorf("record request.auto_approved audit event: %w", err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		b.logger.Error("commit access request failed", "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to commit access request")
-	}
-
-	if ar.Status == accessrequest.StatusPending && b.notifier != nil {
-		b.dispatchPendingNotification(PendingRequestEvent{
-			RequestID:  ar.ID,
+	if createdAR.Status == store.AccessRequestStatusPending && s.notifier != nil {
+		s.dispatchPendingNotification(PendingRequestEvent{
+			RequestID:  createdAR.ID,
 			AgentID:    ag.ID,
 			AgentName:  ag.Name,
 			AgentTags:  append([]string(nil), ag.Tags...),
-			SecretRefs: append([]string(nil), ar.SecretRefs...),
-			Mode:       string(ar.Mode),
-			Command:    append([]string(nil), ar.Command...),
-			Action:     derefString(ar.Action),
-			Reason:     derefString(ar.Reason),
-			ClientIP:   ar.ClientIP,
-			ExpiresAt:  ar.ExpiresAt,
-			CreatedAt:  ar.CreatedAt,
+			SecretRefs: append([]string(nil), createdAR.SecretRefs...),
+			Mode:       string(createdAR.Mode),
+			Command:    append([]string(nil), createdAR.Command...),
+			Action:     derefString(createdAR.Action),
+			Reason:     derefString(createdAR.Reason),
+			ClientIP:   createdAR.ClientIP,
+			ExpiresAt:  createdAR.ExpiresAt,
+			CreatedAt:  createdAR.CreatedAt,
 		})
 	}
 
-	return c.JSON(http.StatusCreated, toAccessRequestView(ar, ag, createdGrant))
+	view := toAccessRequestView(createdAR, ag, createdGrant)
+	return &view, nil
 }
 
-func (b *Broker) handleGetRequest(c echo.Context) error {
-	ag := agentFromContext(c)
-	reqID := strings.TrimSpace(c.Param("id"))
+// GetRequest returns the current state of an Agent-owned Access Request,
+// optionally long-polling up to wait (capped at MaxPollWait) until it leaves pending.
+func (s *Service) GetRequest(ctx context.Context, ag *store.Agent, reqID string, wait time.Duration) (*AccessRequestView, error) {
+	reqID = strings.TrimSpace(reqID)
 	if reqID == "" {
-		return writeError(c, http.StatusBadRequest, "invalid_request", "request id is required")
+		return nil, fmt.Errorf("%w: request id is required", ErrInvalidInput)
 	}
-
-	waitDuration, err := parseWaitParam(c.QueryParam("wait"), b.maxPollWait)
-	if err != nil {
-		return writeError(c, http.StatusBadRequest, "invalid_request", err.Error())
+	if wait < 0 {
+		return nil, fmt.Errorf("%w: wait duration must not be negative", ErrInvalidInput)
 	}
-
-	ctx := c.Request().Context()
+	if wait > s.maxPollWait {
+		wait = s.maxPollWait
+	}
 
 	var notifyCh chan struct{}
-	if waitDuration > 0 {
-		notifyCh = b.waiters.Subscribe(reqID)
-		defer b.waiters.Unsubscribe(reqID, notifyCh)
+	if wait > 0 {
+		notifyCh = s.waiters.Subscribe(reqID)
+		defer s.waiters.Unsubscribe(reqID, notifyCh)
 	}
 
-	view, status, expiresAt, err := b.loadOwnedAccessRequest(ctx, reqID, ag)
+	view, status, expiresAt, err := s.loadOwnedAccessRequest(ctx, reqID, ag)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return writeError(c, http.StatusNotFound, "not_found", "access request not found")
-		}
-		b.logger.Error("load access request failed", "request_id", reqID, "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to load access request")
+		return nil, err
 	}
 
-	if status != accessrequest.StatusPending || waitDuration == 0 {
-		return c.JSON(http.StatusOK, view)
+	if status != store.AccessRequestStatusPending || wait == 0 {
+		return &view, nil
 	}
 
-	pollWindow := waitDuration
-	if untilExpiry := expiresAt.Sub(b.clock.Now().UTC()); untilExpiry > 0 && untilExpiry < pollWindow {
+	pollWindow := wait
+	if untilExpiry := expiresAt.Sub(s.clock.Now().UTC()); untilExpiry > 0 && untilExpiry < pollWindow {
 		pollWindow = untilExpiry
 	}
 
@@ -298,156 +295,105 @@ func (b *Broker) handleGetRequest(c echo.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return nil, ctx.Err()
 		case <-notifyCh:
-			view, status, _, err = b.loadOwnedAccessRequest(ctx, reqID, ag)
+			view, status, _, err = s.loadOwnedAccessRequest(ctx, reqID, ag)
 			if err != nil {
-				if errors.Is(err, ErrNotFound) {
-					return writeError(c, http.StatusNotFound, "not_found", "access request not found")
-				}
-				b.logger.Error("reload access request after wakeup failed", "request_id", reqID, "error", err)
-				return writeError(c, http.StatusInternalServerError, "internal_error", "failed to load access request")
+				return nil, err
 			}
-			if status != accessrequest.StatusPending {
-				return c.JSON(http.StatusOK, view)
+			if status != store.AccessRequestStatusPending {
+				return &view, nil
 			}
 		case <-timer.C:
-			view, _, _, err = b.loadOwnedAccessRequest(ctx, reqID, ag)
+			view, _, _, err = s.loadOwnedAccessRequest(ctx, reqID, ag)
 			if err != nil {
-				if errors.Is(err, ErrNotFound) {
-					return writeError(c, http.StatusNotFound, "not_found", "access request not found")
-				}
-				b.logger.Error("reload access request after poll timeout failed", "request_id", reqID, "error", err)
-				return writeError(c, http.StatusInternalServerError, "internal_error", "failed to load access request")
+				return nil, err
 			}
-			return c.JSON(http.StatusOK, view)
+			return &view, nil
 		}
 	}
 }
 
-func (b *Broker) loadOwnedAccessRequest(ctx context.Context, reqID string, ag *ent.Agent) (AccessRequestView, accessrequest.Status, time.Time, error) {
-	ar, err := b.db.AccessRequest.Query().
-		Where(
-			accessrequest.IDEQ(reqID),
-			accessrequest.AgentIDEQ(ag.ID),
-		).
-		WithGrants(func(gq *ent.GrantQuery) {
-			gq.Order(ent.Desc(grant.FieldCreatedAt))
-		}).
-		Only(ctx)
+func (s *Service) loadOwnedAccessRequest(ctx context.Context, reqID string, ag *store.Agent) (AccessRequestView, store.AccessRequestStatus, time.Time, error) {
+	ar, err := s.store.GetOwnedAccessRequest(ctx, reqID, ag.ID)
 	if err != nil {
-		if ent.IsNotFound(err) {
+		if errors.Is(err, store.ErrNotFound) {
 			return AccessRequestView{}, "", time.Time{}, ErrNotFound
 		}
 		return AccessRequestView{}, "", time.Time{}, err
 	}
 
-	now := b.clock.Now().UTC()
-	if ar.Status == accessrequest.StatusPending && !ar.ExpiresAt.After(now) {
-		expired, err := b.expireRequestIfDue(ctx, ar.ID, now)
+	now := s.clock.Now().UTC()
+	if ar.Status == store.AccessRequestStatusPending && !ar.ExpiresAt.After(now) {
+		expired, err := s.expireRequestIfDue(ctx, ar.ID, now)
 		if err != nil {
 			return AccessRequestView{}, "", time.Time{}, err
 		}
 		if expired {
-			ar, err = b.db.AccessRequest.Query().
-				Where(
-					accessrequest.IDEQ(reqID),
-					accessrequest.AgentIDEQ(ag.ID),
-				).
-				WithGrants(func(gq *ent.GrantQuery) {
-					gq.Order(ent.Desc(grant.FieldCreatedAt))
-				}).
-				Only(ctx)
+			ar, err = s.store.GetOwnedAccessRequest(ctx, reqID, ag.ID)
 			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return AccessRequestView{}, "", time.Time{}, ErrNotFound
+				}
 				return AccessRequestView{}, "", time.Time{}, err
 			}
 		}
 	}
 
-	var latestGrant *ent.Grant
-	if len(ar.Edges.Grants) > 0 {
-		latestGrant = ar.Edges.Grants[0]
-	}
-	return toAccessRequestView(ar, ag, latestGrant), ar.Status, ar.ExpiresAt, nil
+	return toAccessRequestView(ar, ag, ar.LatestGrant), ar.Status, ar.ExpiresAt, nil
 }
 
-type completeAccessRequestBody struct {
-	ExitCode   *int   `json:"exit_code"`
-	DurationMS *int64 `json:"duration_ms"`
-}
-
-type completeAccessRequestResponse struct {
-	Status     string `json:"status"`
-	RequestID  string `json:"request_id"`
-	ExitCode   int    `json:"exit_code"`
-	DurationMS int64  `json:"duration_ms"`
-}
-
-func (b *Broker) handleCompleteRequest(c echo.Context) error {
-	ag := agentFromContext(c)
-	reqID := strings.TrimSpace(c.Param("id"))
+// CompleteRequest records a best-effort command.completed Audit Event for an
+// approved or consumed Access Request owned by the calling Agent.
+func (s *Service) CompleteRequest(ctx context.Context, ag *store.Agent, reqID string, input CompleteRequestInput) (*CompleteRequestResult, error) {
+	reqID = strings.TrimSpace(reqID)
 	if reqID == "" {
-		return writeError(c, http.StatusBadRequest, "invalid_request", "request id is required")
+		return nil, fmt.Errorf("%w: request id is required", ErrInvalidInput)
+	}
+	if input.ExitCode == nil {
+		return nil, fmt.Errorf("%w: exit_code is required", ErrInvalidInput)
+	}
+	if input.DurationMS == nil || *input.DurationMS < 0 {
+		return nil, fmt.Errorf("%w: duration_ms is required and must not be negative", ErrInvalidInput)
 	}
 
-	var req completeAccessRequestBody
-	if err := c.Bind(&req); err != nil {
-		return writeError(c, http.StatusBadRequest, "invalid_request", "invalid json payload")
-	}
-	if req.ExitCode == nil {
-		return writeError(c, http.StatusBadRequest, "invalid_request", "exit_code is required")
-	}
-	if req.DurationMS == nil || *req.DurationMS < 0 {
-		return writeError(c, http.StatusBadRequest, "invalid_request", "duration_ms is required and must not be negative")
-	}
-
-	ctx := c.Request().Context()
-	now := b.clock.Now().UTC()
-	clientIP := c.RealIP()
-
-	ar, err := b.db.AccessRequest.Query().
-		Where(
-			accessrequest.IDEQ(reqID),
-			accessrequest.AgentIDEQ(ag.ID),
-		).
-		WithGrants(func(gq *ent.GrantQuery) {
-			gq.Order(ent.Desc(grant.FieldCreatedAt))
-		}).
-		Only(ctx)
+	now := s.clock.Now().UTC()
+	ar, err := s.store.GetOwnedAccessRequest(ctx, reqID, ag.ID)
 	if err != nil {
-		if ent.IsNotFound(err) {
-			return writeError(c, http.StatusNotFound, "not_found", "access request not found")
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrNotFound
 		}
-		b.logger.Error("load access request for completion failed", "request_id", reqID, "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to load access request")
+		return nil, fmt.Errorf("load access request for completion: %w", err)
 	}
 
-	if ar.Status == accessrequest.StatusPending && !ar.ExpiresAt.After(now) {
-		_, _ = b.expireRequestIfDue(ctx, ar.ID, now)
-		return writeError(c, http.StatusConflict, "invalid_state", "access request has expired")
+	if ar.Status == store.AccessRequestStatusPending && !ar.ExpiresAt.After(now) {
+		_, _ = s.expireRequestIfDue(ctx, ar.ID, now)
+		return nil, fmt.Errorf("%w: access request has expired", ErrConflict)
 	}
-	if ar.Status != accessrequest.StatusConsumed && ar.Status != accessrequest.StatusApproved {
-		return writeError(c, http.StatusConflict, "invalid_state", "completion can only be reported for approved or consumed requests")
+	if ar.Status != store.AccessRequestStatusConsumed && ar.Status != store.AccessRequestStatusApproved {
+		return nil, fmt.Errorf("%w: completion can only be reported for approved or consumed requests", ErrConflict)
 	}
 
 	var grantID *string
-	if len(ar.Edges.Grants) > 0 {
-		gid := ar.Edges.Grants[0].ID
+	if ar.LatestGrant != nil {
+		gid := ar.LatestGrant.ID
 		grantID = &gid
 	}
 
+	clientIP := input.ClientIP
 	cmdOrAction := formatCommandOrAction(string(ar.Mode), ar.Command, derefString(ar.Action))
-	if err := createAuditEvent(ctx, b.db.AuditEvent, auditRecord{
+	if _, err := s.store.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+		ID:              uuid.NewString(),
 		EventType:       AuditEventCommandCompleted,
-		ActorType:       auditevent.ActorTypeAgent,
+		ActorType:       store.AuditActorTypeAgent,
 		ActorID:         ag.ID,
 		RequestID:       &ar.ID,
 		GrantID:         grantID,
 		SecretRefs:      ar.SecretRefs,
 		CommandOrAction: &cmdOrAction,
 		Reason:          ar.Reason,
-		ExitCode:        req.ExitCode,
-		DurationMS:      req.DurationMS,
+		ExitCode:        input.ExitCode,
+		DurationMS:      input.DurationMS,
 		ClientIP:        &clientIP,
 		Metadata: map[string]any{
 			"agent_id":   ag.ID,
@@ -455,38 +401,15 @@ func (b *Broker) handleCompleteRequest(c echo.Context) error {
 		},
 		CreatedAt: now,
 	}); err != nil {
-		b.logger.Error("record command.completed audit event failed", "request_id", ar.ID, "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to write audit event")
+		return nil, fmt.Errorf("record command.completed audit event: %w", err)
 	}
 
-	return c.JSON(http.StatusOK, completeAccessRequestResponse{
+	return &CompleteRequestResult{
 		Status:     "recorded",
 		RequestID:  ar.ID,
-		ExitCode:   *req.ExitCode,
-		DurationMS: *req.DurationMS,
-	})
-}
-
-func parseWaitParam(raw string, maxWait time.Duration) (time.Duration, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0, nil
-	}
-	d, err := time.ParseDuration(trimmed)
-	if err != nil {
-		if secs, intErr := strconv.Atoi(trimmed); intErr == nil {
-			d = time.Duration(secs) * time.Second
-		} else {
-			return 0, fmt.Errorf("invalid wait duration %q", raw)
-		}
-	}
-	if d < 0 {
-		return 0, fmt.Errorf("wait duration must not be negative")
-	}
-	if d > maxWait {
-		d = maxWait
-	}
-	return d, nil
+		ExitCode:   *input.ExitCode,
+		DurationMS: *input.DurationMS,
+	}, nil
 }
 
 const defaultAsyncNotifyTimeout = 30 * time.Second
@@ -495,9 +418,9 @@ type dispatchTimeoutProvider interface {
 	DispatchTimeout() time.Duration
 }
 
-func (b *Broker) dispatchPendingNotification(event PendingRequestEvent) {
-	notifier := b.notifier
-	logger := b.logger
+func (s *Service) dispatchPendingNotification(event PendingRequestEvent) {
+	notifier := s.notifier
+	logger := s.logger
 	timeout := defaultAsyncNotifyTimeout
 	if tp, ok := notifier.(dispatchTimeoutProvider); ok {
 		if d := tp.DispatchTimeout(); d > 0 {
@@ -518,7 +441,7 @@ func (b *Broker) dispatchPendingNotification(event PendingRequestEvent) {
 	}()
 }
 
-func validateCreateAccessRequest(req *createAccessRequestBody) error {
+func validateCreateRequestInput(req *CreateRequestInput) error {
 	if len(req.SecretRefs) == 0 {
 		return fmt.Errorf("secret_refs must contain at least one Secret Reference")
 	}
@@ -538,12 +461,12 @@ func validateCreateAccessRequest(req *createAccessRequestBody) error {
 
 	req.Mode = strings.TrimSpace(req.Mode)
 	switch req.Mode {
-	case string(accessrequest.ModeCli):
+	case string(store.AccessRequestModeCLI):
 		if len(req.Command) == 0 || strings.TrimSpace(req.Command[0]) == "" {
 			return fmt.Errorf("cli mode requires a non-empty command argv array")
 		}
 		req.Action = ""
-	case string(accessrequest.ModeAPI):
+	case string(store.AccessRequestModeAPI):
 		req.Action = strings.TrimSpace(req.Action)
 		if req.Action == "" {
 			return fmt.Errorf("api mode requires a non-empty action description")
@@ -559,13 +482,13 @@ func validateCreateAccessRequest(req *createAccessRequestBody) error {
 }
 
 func formatCommandOrAction(mode string, command []string, action string) string {
-	if mode == string(accessrequest.ModeCli) {
+	if mode == string(store.AccessRequestModeCLI) {
 		return strings.Join(command, " ")
 	}
 	return action
 }
 
-func toAccessRequestView(ar *ent.AccessRequest, ag *ent.Agent, g *ent.Grant) AccessRequestView {
+func toAccessRequestView(ar *store.AccessRequest, ag *store.Agent, g *store.Grant) AccessRequestView {
 	resp := AccessRequestView{
 		ID:           ar.ID,
 		AgentID:      ar.AgentID,
@@ -582,11 +505,17 @@ func toAccessRequestView(ar *ent.AccessRequest, ag *ent.Agent, g *ent.Grant) Acc
 		DecidedAt:    ar.DecidedAt,
 		CreatedAt:    ar.CreatedAt,
 	}
+	if ag == nil {
+		ag = ar.Agent
+	}
 	if ag != nil {
 		resp.AgentName = ag.Name
 		if len(ag.Tags) > 0 {
 			resp.AgentTags = ag.Tags
 		}
+	}
+	if g == nil {
+		g = ar.LatestGrant
 	}
 	if g != nil {
 		resp.Grant = &GrantSummary{
@@ -602,4 +531,11 @@ func toAccessRequestView(ar *ent.AccessRequest, ag *ent.Agent, g *ent.Grant) Acc
 		}
 	}
 	return resp
+}
+
+func derefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }

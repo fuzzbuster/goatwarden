@@ -4,93 +4,74 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 
-	"github.com/goatwarden/goatwarden/internal/ent"
-	"github.com/goatwarden/goatwarden/internal/ent/accessrequest"
-	"github.com/goatwarden/goatwarden/internal/ent/agent"
-	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
-	"github.com/goatwarden/goatwarden/internal/ent/grant"
 	"github.com/goatwarden/goatwarden/internal/provider"
-	"github.com/labstack/echo/v4"
+	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/google/uuid"
 )
 
-type redeemResponse struct {
-	Secrets map[string]string `json:"secrets"`
-}
-
-func (b *Broker) handleRedeemRequest(c echo.Context) error {
-	ag := agentFromContext(c)
-	reqID := strings.TrimSpace(c.Param("id"))
+// RedeemRequest validates Agent ownership and active Grant eligibility, fetches
+// the approved secrets just-in-time from the Secret Provider, atomically consumes
+// the one_shot Grant and records a grant.redeemed Audit Event, and returns the
+// fetched secret values once. Callers should clear the returned map after use.
+func (s *Service) RedeemRequest(ctx context.Context, ag *store.Agent, reqID, clientIP string) (map[string]string, error) {
+	reqID = strings.TrimSpace(reqID)
 	if reqID == "" {
-		return writeError(c, http.StatusBadRequest, "invalid_request", "request id is required")
+		return nil, fmt.Errorf("%w: request id is required", ErrInvalidInput)
 	}
 
-	ctx := c.Request().Context()
-	ar, err := b.db.AccessRequest.Query().
-		Where(accessrequest.IDEQ(reqID), accessrequest.AgentIDEQ(ag.ID)).
-		Only(ctx)
+	ar, err := s.store.GetOwnedAccessRequest(ctx, reqID, ag.ID)
 	if err != nil {
-		if ent.IsNotFound(err) {
-			return writeError(c, http.StatusNotFound, "not_found", "access request not found")
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrNotFound
 		}
-		b.logger.Error("load access request failed", "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to load access request")
+		return nil, fmt.Errorf("load access request: %w", err)
 	}
 
-	now := b.clock.Now().UTC()
-	if ar.Status == accessrequest.StatusPending && !ar.ExpiresAt.After(now) {
-		_, _ = b.expireRequestIfDue(ctx, ar.ID, now)
+	now := s.clock.Now().UTC()
+	if ar.Status == store.AccessRequestStatusPending && !ar.ExpiresAt.After(now) {
+		_, _ = s.expireRequestIfDue(ctx, ar.ID, now)
 	}
-	if ar.Status != accessrequest.StatusApproved {
-		return writeError(c, http.StatusConflict, "grant_not_redeemable", "access request is not in approved state")
+	if ar.Status != store.AccessRequestStatusApproved {
+		return nil, fmt.Errorf("%w: access request is not in approved state", ErrGrantNotRedeemable)
 	}
 
 	// Keep duplicate calls from fetching in parallel on this Broker. Only the
-	// database transaction below decides who can receive secrets.
-	if _, inFlight := b.redeeming.LoadOrStore(ar.ID, struct{}{}); inFlight {
-		return writeError(c, http.StatusConflict, "grant_not_redeemable", "grant redemption is already in progress")
+	// atomic database transaction below decides who can receive secrets.
+	if _, inFlight := s.redeeming.LoadOrStore(ar.ID, struct{}{}); inFlight {
+		return nil, fmt.Errorf("%w: grant redemption is already in progress", ErrGrantNotRedeemable)
 	}
-	defer b.redeeming.Delete(ar.ID)
+	defer s.redeeming.Delete(ar.ID)
 
-	g, err := b.db.Grant.Query().
-		Where(grant.RequestIDEQ(ar.ID), grant.AgentIDEQ(ag.ID)).
-		Order(ent.Desc(grant.FieldCreatedAt)).
-		First(ctx)
+	g, err := s.store.GetLatestGrantForRequest(ctx, ar.ID, ag.ID)
 	if err != nil {
-		if ent.IsNotFound(err) {
-			return writeError(c, http.StatusConflict, "grant_not_redeemable", "no grant available for access request")
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, fmt.Errorf("%w: no grant available for access request", ErrGrantNotRedeemable)
 		}
-		b.logger.Error("load grant failed", "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to load grant")
+		return nil, fmt.Errorf("load grant: %w", err)
 	}
-	if g.Mode != grant.ModeOneShot || g.RemainingUses != 1 || !g.ExpiresAt.After(b.clock.Now().UTC()) {
-		return writeError(c, http.StatusConflict, "grant_not_redeemable", "grant is not an active one-shot grant")
+	if g.Mode != store.GrantModeOneShot || g.RemainingUses != 1 || !g.ExpiresAt.After(s.clock.Now().UTC()) {
+		return nil, fmt.Errorf("%w: grant is not an active one-shot grant", ErrGrantNotRedeemable)
 	}
 
 	// Fetch without holding a database transaction or persistently reserving a
 	// use. A failed fetch or Broker restart here leaves the Grant untouched.
-	secrets, err := b.fetchApprovedSecrets(ctx, g.ScopeSecretRefs)
+	secrets, err := s.fetchApprovedSecrets(ctx, g.ScopeSecretRefs)
 	if err != nil {
-		b.logger.Warn("secret provider fetch failed during redemption", "request_id", ar.ID, "grant_id", g.ID, "error", err)
-		return writeError(c, http.StatusBadGateway, "provider_error", "failed to fetch secrets from secret provider")
-	}
-	defer clear(secrets)
-
-	if err := b.finalizeRedemption(ctx, ar, g, ag, c.RealIP()); err != nil {
-		if errors.Is(err, ErrConflict) {
-			return writeError(c, http.StatusConflict, "grant_not_redeemable", "grant is no longer redeemable")
-		}
-		b.logger.Error("finalize grant redemption failed", "request_id", ar.ID, "grant_id", g.ID, "error", err)
-		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to finalize grant redemption")
+		s.logger.Warn("secret provider fetch failed during redemption", "request_id", ar.ID, "grant_id", g.ID, "error", err)
+		return nil, fmt.Errorf("%w: %v", ErrProviderFailed, err)
 	}
 
-	c.Response().Header().Set("Cache-Control", "no-store")
-	return c.JSON(http.StatusOK, redeemResponse{Secrets: secrets})
+	if err := s.finalizeRedemption(ctx, ar, g, ag, clientIP); err != nil {
+		clear(secrets)
+		return nil, err
+	}
+
+	return secrets, nil
 }
 
-func (b *Broker) fetchApprovedSecrets(ctx context.Context, secretRefs []string) (map[string]string, error) {
+func (s *Service) fetchApprovedSecrets(ctx context.Context, secretRefs []string) (map[string]string, error) {
 	byNamespace := make(map[string][]string)
 	nsOrder := make([]string, 0)
 	for _, ref := range secretRefs {
@@ -107,7 +88,7 @@ func (b *Broker) fetchApprovedSecrets(ctx context.Context, secretRefs []string) 
 	result := make(map[string]string, len(secretRefs))
 	for _, ns := range nsOrder {
 		keys := byNamespace[ns]
-		fetched, err := b.provider.FetchSecrets(ctx, ns, keys)
+		fetched, err := s.provider.FetchSecrets(ctx, ns, keys)
 		if err != nil {
 			return nil, fmt.Errorf("fetch namespace %q: %w", ns, err)
 		}
@@ -122,78 +103,53 @@ func (b *Broker) fetchApprovedSecrets(ctx context.Context, secretRefs []string) 
 	return result, nil
 }
 
-func (b *Broker) finalizeRedemption(
+func (s *Service) finalizeRedemption(
 	ctx context.Context,
-	ar *ent.AccessRequest,
-	g *ent.Grant,
-	ag *ent.Agent,
+	ar *store.AccessRequest,
+	g *store.Grant,
+	ag *store.Agent,
 	clientIP string,
 ) error {
-	tx, err := b.db.Tx(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	return s.store.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
+		// Recheck expiration and revocation after the provider call. Commit the
+		// one-shot use, request status and audit together, before returning secrets.
+		now := s.clock.Now().UTC()
+		consumedGrant, err := tx.CASConsumeOneShotGrant(ctx, g.ID, now)
+		if err != nil {
+			return err
+		}
+		if !consumedGrant {
+			return fmt.Errorf("%w: grant is no longer redeemable", ErrGrantNotRedeemable)
+		}
 
-	// Recheck expiration and revocation after the provider call. Commit the
-	// one-shot use, request status and audit together, before writing the response.
-	now := b.clock.Now().UTC()
-	updated, err := tx.Grant.Update().
-		Where(
-			grant.IDEQ(g.ID),
-			grant.ModeEQ(grant.ModeOneShot),
-			grant.RemainingUsesEQ(1),
-			grant.ConsumedAtIsNil(),
-			grant.ExpiresAtGT(now),
-			grant.HasAgentWith(agent.RevokedAtIsNil()),
-		).
-		SetRemainingUses(0).
-		SetConsumedAt(now).
-		Save(ctx)
-	if err != nil {
-		return err
-	}
-	if updated != 1 {
-		return ErrConflict
-	}
+		consumedReq, err := tx.CASConsumeAccessRequest(ctx, ar.ID)
+		if err != nil {
+			return err
+		}
+		if !consumedReq {
+			return fmt.Errorf("%w: grant is no longer redeemable", ErrGrantNotRedeemable)
+		}
 
-	updated, err = tx.AccessRequest.Update().
-		Where(accessrequest.IDEQ(ar.ID), accessrequest.StatusEQ(accessrequest.StatusApproved)).
-		SetStatus(accessrequest.StatusConsumed).
-		Save(ctx)
-	if err != nil {
-		return err
-	}
-	if updated != 1 {
-		return ErrConflict
-	}
-
-	cmdOrAction := formatCommandOrAction(string(ar.Mode), ar.Command, derefString(ar.Action))
-	if err := createAuditEvent(ctx, tx.AuditEvent, auditRecord{
-		EventType:       AuditEventGrantRedeemed,
-		ActorType:       auditevent.ActorTypeAgent,
-		ActorID:         ag.ID,
-		RequestID:       &ar.ID,
-		GrantID:         &g.ID,
-		SecretRefs:      g.ScopeSecretRefs,
-		CommandOrAction: &cmdOrAction,
-		Reason:          ar.Reason,
-		ClientIP:        &clientIP,
-		Metadata: map[string]any{
-			"agent_id":   ag.ID,
-			"agent_name": ag.Name,
-		},
-		CreatedAt: now,
-	}); err != nil {
-		return err
-	}
-
-	return tx.Commit()
-}
-
-func derefString(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
+		cmdOrAction := formatCommandOrAction(string(ar.Mode), ar.Command, derefString(ar.Action))
+		if _, err := tx.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+			ID:              uuid.NewString(),
+			EventType:       AuditEventGrantRedeemed,
+			ActorType:       store.AuditActorTypeAgent,
+			ActorID:         ag.ID,
+			RequestID:       &ar.ID,
+			GrantID:         &g.ID,
+			SecretRefs:      g.ScopeSecretRefs,
+			CommandOrAction: &cmdOrAction,
+			Reason:          ar.Reason,
+			ClientIP:        &clientIP,
+			Metadata: map[string]any{
+				"agent_id":   ag.ID,
+				"agent_name": ag.Name,
+			},
+			CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		return nil
+	})
 }

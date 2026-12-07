@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -14,19 +13,28 @@ import (
 
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
-	"github.com/goatwarden/goatwarden/internal/ent"
 	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
-	"github.com/labstack/echo/v4"
+	"github.com/goatwarden/goatwarden/internal/store"
 )
 
 var (
 	// ErrNotFound indicates a requested Broker resource does not exist.
 	ErrNotFound = errors.New("not found")
-	// ErrConflict indicates a state-transition conflict (such as duplicate decision or expired request).
+	// ErrConflict indicates a state-transition or uniqueness conflict.
 	ErrConflict = errors.New("conflict")
 	// ErrInvalidInput indicates invalid request parameters or filter syntax.
 	ErrInvalidInput = errors.New("invalid input")
+	// ErrUnauthorized indicates missing or invalid caller credentials.
+	ErrUnauthorized = errors.New("unauthorized")
+	// ErrAgentRevoked indicates the authenticating Agent API key has been revoked.
+	ErrAgentRevoked = errors.New("agent api key has been revoked")
+	// ErrPolicyDenied indicates the Policy Engine denied an Access Request.
+	ErrPolicyDenied = errors.New("access request denied by policy")
+	// ErrProviderFailed indicates an upstream Secret Provider error.
+	ErrProviderFailed = errors.New("secret provider error")
+	// ErrGrantNotRedeemable indicates a Grant cannot be redeemed (expired, consumed, or in-flight).
+	ErrGrantNotRedeemable = errors.New("grant not redeemable")
 )
 
 const defaultMaxPollWait = 20 * time.Second
@@ -53,9 +61,9 @@ type PendingNotifier interface {
 	NotifyPending(ctx context.Context, event PendingRequestEvent) error
 }
 
-// Options configures a Goatwarden Broker instance.
+// Options configures a Goatwarden Broker domain Service.
 type Options struct {
-	DB                *ent.Client
+	Store             store.Store
 	Provider          provider.SecretProvider
 	Policy            policy.Evaluator
 	Namespaces        []string
@@ -69,11 +77,11 @@ type Options struct {
 	MaxPollWait       time.Duration
 }
 
-// Broker coordinates authentication, Policy Rule evaluation, Grants, JIT secret
-// retrieval, and Audit Events over HTTP.
-type Broker struct {
-	echo              *echo.Echo
-	db                *ent.Client
+// Service coordinates Agent/Approver authentication, Policy Rule evaluation,
+// Access Request lifecycle, Grant issuance & JIT redemption, and Audit Events.
+// It is transport-agnostic and persistence-implementation-agnostic.
+type Service struct {
+	store             store.Store
 	provider          provider.SecretProvider
 	policy            policy.Evaluator
 	namespaces        []string
@@ -83,22 +91,16 @@ type Broker struct {
 	waiters           *requestWaiterHub
 	redeeming         sync.Map // access request ID -> in-flight redemption
 	approvers         []approverEntry
-	sessionAuth       ApproverSessionAuthenticator
 	requestDefaultTTL time.Duration
 	requestMaxTTL     time.Duration
 	grantTTL          time.Duration
 	maxPollWait       time.Duration
 }
 
-type apiError struct {
-	Error   string `json:"error"`
-	Message string `json:"message"`
-}
-
-// New constructs a new Broker with its Echo HTTP router configured.
-func New(opts Options) (*Broker, error) {
-	if opts.DB == nil {
-		return nil, fmt.Errorf("broker requires non-nil ent database")
+// New constructs a new Goatwarden Broker domain Service.
+func New(opts Options) (*Service, error) {
+	if opts.Store == nil {
+		return nil, fmt.Errorf("broker requires non-nil store")
 	}
 	if opts.Provider == nil {
 		return nil, fmt.Errorf("broker requires non-nil SecretProvider")
@@ -138,18 +140,8 @@ func New(opts Options) (*Broker, error) {
 		})
 	}
 
-	e := echo.New()
-	e.HideBanner = true
-	e.HidePort = true
-	e.IPExtractor = echo.ExtractIPFromXFFHeader(
-		echo.TrustLoopback(true),
-		echo.TrustLinkLocal(true),
-		echo.TrustPrivateNet(true),
-	)
-
-	b := &Broker{
-		echo:              e,
-		db:                opts.DB,
+	return &Service{
+		store:             opts.Store,
 		provider:          opts.Provider,
 		policy:            opts.Policy,
 		namespaces:        namespaces,
@@ -162,56 +154,17 @@ func New(opts Options) (*Broker, error) {
 		requestMaxTTL:     opts.RequestMaxTTL,
 		grantTTL:          opts.GrantTTL,
 		maxPollWait:       opts.MaxPollWait,
-	}
-
-	b.registerRoutes()
-	return b, nil
-}
-
-func (b *Broker) registerRoutes() {
-	b.echo.GET("/healthz", func(c echo.Context) error {
-		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
-	})
-
-	admin := b.echo.Group("/v1/admin", b.requireApprover)
-	admin.POST("/agents", b.handleCreateAgent)
-	admin.GET("/agents", b.handleListAgents)
-	admin.POST("/agents/:id/revoke", b.handleRevokeAgent)
-
-	approvals := b.echo.Group("/v1/approvals", b.requireApprover)
-	approvals.GET("", b.handleListApprovals)
-	approvals.GET("/:id", b.handleGetApproval)
-	approvals.POST("/:id/approve", b.handleApproveRequest)
-	approvals.POST("/:id/deny", b.handleDenyRequest)
-
-	auditGroup := b.echo.Group("/v1/audit", b.requireApprover)
-	auditGroup.GET("", b.handleQueryAudit)
-
-	agentAPI := b.echo.Group("/v1", b.requireAgent)
-	agentAPI.GET("/secrets", b.handleListSecrets)
-	agentAPI.POST("/requests", b.handleCreateRequest)
-	agentAPI.GET("/requests/:id", b.handleGetRequest)
-	agentAPI.POST("/requests/:id/redeem", b.handleRedeemRequest)
-	agentAPI.POST("/requests/:id/complete", b.handleCompleteRequest)
-}
-
-// Handler returns the Broker's HTTP handler for serving or testing.
-func (b *Broker) Handler() http.Handler {
-	return b.echo
-}
-
-// Echo returns the underlying Echo router.
-func (b *Broker) Echo() *echo.Echo {
-	return b.echo
+	}, nil
 }
 
 // Clock returns the Broker's configured Clock.
-func (b *Broker) Clock() clock.Clock {
-	return b.clock
+func (s *Service) Clock() clock.Clock {
+	return s.clock
 }
 
-func writeError(c echo.Context, status int, code, message string) error {
-	return c.JSON(status, apiError{Error: code, Message: message})
+// MaxPollWait returns the Broker's configured upper bound for long-polling requests.
+func (s *Service) MaxPollWait() time.Duration {
+	return s.maxPollWait
 }
 
 func normalizeNamespaces(raw []string) []string {

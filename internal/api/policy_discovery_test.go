@@ -1,4 +1,4 @@
-package broker_test
+package api_test
 
 import (
 	"context"
@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
-	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
 	"github.com/goatwarden/goatwarden/internal/provider"
-	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/store/entstore"
 )
 
 func newPolicyTestHarness(t *testing.T, policyYAML string, secrets map[string]map[string]string, namespaces ...string) *testHarness {
@@ -37,11 +37,11 @@ func newPolicyTestHarness(t *testing.T, policyYAML string, secrets map[string]ma
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "goatwarden-policy.db")
-	db, err := store.OpenSQLite(context.Background(), dbPath)
+	st, err := entstore.OpenSQLite(context.Background(), dbPath)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 
 	if len(namespaces) == 0 && len(secrets) > 0 {
 		for ns := range secrets {
@@ -54,8 +54,8 @@ func newPolicyTestHarness(t *testing.T, policyYAML string, secrets map[string]ma
 	clk := clock.NewFake(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
-	b, err := broker.New(broker.Options{
-		DB:         db,
+	svc, err := broker.New(broker.Options{
+		Store:      st,
 		Provider:   mem,
 		Policy:     engine,
 		Namespaces: namespaces,
@@ -72,13 +72,20 @@ func newPolicyTestHarness(t *testing.T, policyYAML string, secrets map[string]ma
 		t.Fatalf("create broker: %v", err)
 	}
 
-	srv := httptest.NewServer(b.Handler())
+	apiSrv, err := api.New(svc, api.Options{Logger: logger})
+	if err != nil {
+		t.Fatalf("create api server: %v", err)
+	}
+
+	srv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(srv.Close)
 
 	return &testHarness{
 		t:        t,
+		broker:   svc,
+		apiSrv:   apiSrv,
 		server:   srv,
-		db:       db,
+		store:    st,
 		dbPath:   dbPath,
 		provider: mem,
 		clock:    clk,
@@ -127,10 +134,7 @@ policy:
 		t.Fatalf("expected 403 for explicit deny rule before require_approval, got %d: %s", resp.StatusCode, string(body))
 	}
 
-	deniedEvents, err := h.db.AuditEvent.Query().Where(auditevent.EventTypeEQ("request.denied")).All(context.Background())
-	if err != nil {
-		t.Fatalf("query request.denied audit events: %v", err)
-	}
+	deniedEvents := h.auditEventsAsc("request.denied")
 	if len(deniedEvents) != 2 {
 		t.Fatalf("expected 2 request.denied audit events, got %d", len(deniedEvents))
 	}
@@ -186,11 +190,11 @@ policy:
 func TestPolicyMatchingByAgentIDTagGlobModeAndCommandRegex(t *testing.T) {
 	// Bootstrap an Agent first so we can reference its exact UUID in YAML Policy Rules.
 	dbPath := filepath.Join(t.TempDir(), "goatwarden-matching.db")
-	db, err := store.OpenSQLite(context.Background(), dbPath)
+	st, err := entstore.OpenSQLite(context.Background(), dbPath)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 
 	secrets := map[string]map[string]string{
 		"dev":          {"REDIS_URL": "redis://dev"},
@@ -201,8 +205,8 @@ func TestPolicyMatchingByAgentIDTagGlobModeAndCommandRegex(t *testing.T) {
 	clk := clock.NewFake(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
-	bootstrapBroker, err := broker.New(broker.Options{
-		DB:       db,
+	bootstrapSvc, err := broker.New(broker.Options{
+		Store:    st,
 		Provider: mem,
 		Clock:    clk,
 		Logger:   logger,
@@ -213,8 +217,12 @@ func TestPolicyMatchingByAgentIDTagGlobModeAndCommandRegex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create bootstrap broker: %v", err)
 	}
-	bootSrv := httptest.NewServer(bootstrapBroker.Handler())
-	bootH := &testHarness{t: t, server: bootSrv, db: db, dbPath: dbPath, provider: mem, clock: clk}
+	bootstrapAPI, err := api.New(bootstrapSvc, api.Options{Logger: logger})
+	if err != nil {
+		t.Fatalf("create bootstrap api: %v", err)
+	}
+	bootSrv := httptest.NewServer(bootstrapAPI.Handler())
+	bootH := &testHarness{t: t, broker: bootstrapSvc, apiSrv: bootstrapAPI, server: bootSrv, store: st, dbPath: dbPath, provider: mem, clock: clk}
 	opsID, opsKey := bootH.createAgent("ops-runner", "ops")
 	_, devKey := bootH.createAgent("dev-assistant", "dev")
 	_, billingKey := bootH.createAgent("billing-service", "billing")
@@ -249,8 +257,8 @@ policy:
 		t.Fatalf("build engine: %v", err)
 	}
 
-	b, err := broker.New(broker.Options{
-		DB:         db,
+	svc, err := broker.New(broker.Options{
+		Store:      st,
 		Provider:   mem,
 		Policy:     engine,
 		Namespaces: []string{"dev", "prod", "prod/billing"},
@@ -263,9 +271,13 @@ policy:
 	if err != nil {
 		t.Fatalf("create broker: %v", err)
 	}
-	srv := httptest.NewServer(b.Handler())
+	apiSrv, err := api.New(svc, api.Options{Logger: logger})
+	if err != nil {
+		t.Fatalf("create api server: %v", err)
+	}
+	srv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(srv.Close)
-	h := &testHarness{t: t, server: srv, db: db, dbPath: dbPath, provider: mem, clock: clk}
+	h := &testHarness{t: t, broker: svc, apiSrv: apiSrv, server: srv, store: st, dbPath: dbPath, provider: mem, clock: clk}
 
 	// Agent matched by exact Agent ID with allowed CLI command_regex -> 201 pending.
 	resp, body := h.doJSON(http.MethodPost, "/v1/requests", opsKey, map[string]any{
@@ -376,17 +388,11 @@ policy:
 		t.Fatalf("expected 403 for require_approval+default_deny, got %d: %s", resp.StatusCode, string(body))
 	}
 
-	arCount, err := h.db.AccessRequest.Query().Count(context.Background())
-	if err != nil {
-		t.Fatalf("count access requests: %v", err)
-	}
+	arCount := h.countRows("access_requests")
 	if arCount != 0 {
 		t.Fatalf("expected 0 persisted AccessRequests after denied requests, got %d", arCount)
 	}
-	deniedCount, err := h.db.AuditEvent.Query().Where(auditevent.EventTypeEQ("request.denied")).Count(context.Background())
-	if err != nil {
-		t.Fatalf("count request.denied audit events: %v", err)
-	}
+	deniedCount := len(h.auditEventsAsc("request.denied"))
 	if deniedCount != 2 {
 		t.Fatalf("expected 2 request.denied audit events, got %d", deniedCount)
 	}
@@ -612,11 +618,11 @@ policy:
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "goatwarden-discovery.db")
-	db, err := store.OpenSQLite(context.Background(), dbPath)
+	st, err := entstore.OpenSQLite(context.Background(), dbPath)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 
 	secretValues := []string{
 		"SUPER_SECRET_DEV_REDIS_VALUE",
@@ -646,8 +652,8 @@ policy:
 	clk := clock.NewFake(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
-	b, err := broker.New(broker.Options{
-		DB:         db,
+	svc, err := broker.New(broker.Options{
+		Store:      st,
 		Provider:   spy,
 		Policy:     engine,
 		Namespaces: []string{"prod/billing", "dev", "prod", "internal"},
@@ -660,9 +666,13 @@ policy:
 	if err != nil {
 		t.Fatalf("create broker: %v", err)
 	}
-	srv := httptest.NewServer(b.Handler())
+	apiSrv, err := api.New(svc, api.Options{Logger: logger})
+	if err != nil {
+		t.Fatalf("create api server: %v", err)
+	}
+	srv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(srv.Close)
-	h := &testHarness{t: t, server: srv, db: db, dbPath: dbPath, provider: mem, clock: clk}
+	h := &testHarness{t: t, broker: svc, apiSrv: apiSrv, server: srv, store: st, dbPath: dbPath, provider: mem, clock: clk}
 
 	// Unauthenticated request must return 401.
 	resp, _ := h.doJSON(http.MethodGet, "/v1/secrets", "", nil)

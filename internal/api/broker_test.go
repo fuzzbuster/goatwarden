@@ -1,8 +1,9 @@
-package broker_test
+package api_test
 
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,28 +12,31 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
-	"github.com/goatwarden/goatwarden/internal/ent"
-	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
 	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
 	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/store/entstore"
+	_ "modernc.org/sqlite"
 )
 
 const testApproverToken = "appr_super_secret_token_0123456789"
 
 type testHarness struct {
 	t        *testing.T
-	broker   *broker.Broker
+	broker   *broker.Service
+	apiSrv   *api.Server
 	server   *httptest.Server
-	db       *ent.Client
+	store    store.Store
 	dbPath   string
 	provider *provider.MemoryProvider
 	clock    *clock.FakeClock
@@ -41,18 +45,18 @@ type testHarness struct {
 func newTestHarness(t *testing.T, secrets map[string]map[string]string) *testHarness {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "goatwarden.db")
-	db, err := store.OpenSQLite(context.Background(), dbPath)
+	st, err := entstore.OpenSQLite(context.Background(), dbPath)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 
 	mem := provider.NewMemoryProvider(secrets)
 	clk := clock.NewFake(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
-	b, err := broker.New(broker.Options{
-		DB:       db,
+	svc, err := broker.New(broker.Options{
+		Store:    st,
 		Provider: mem,
 		Policy:   policy.AutoApproveEvaluator{},
 		Clock:    clk,
@@ -68,18 +72,83 @@ func newTestHarness(t *testing.T, secrets map[string]map[string]string) *testHar
 		t.Fatalf("create broker: %v", err)
 	}
 
-	srv := httptest.NewServer(b.Handler())
+	apiSrv, err := api.New(svc, api.Options{Logger: logger})
+	if err != nil {
+		t.Fatalf("create api server: %v", err)
+	}
+
+	srv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(srv.Close)
 
 	return &testHarness{
 		t:        t,
-		broker:   b,
+		broker:   svc,
+		apiSrv:   apiSrv,
 		server:   srv,
-		db:       db,
+		store:    st,
 		dbPath:   dbPath,
 		provider: mem,
 		clock:    clk,
 	}
+}
+
+func (h *testHarness) auditEventsAsc(eventTypes ...string) []*store.AuditEvent {
+	h.t.Helper()
+	res, err := h.store.QueryAuditEvents(context.Background(), store.AuditQueryFilter{
+		EventTypes: eventTypes,
+		Limit:      200,
+	})
+	if err != nil {
+		h.t.Fatalf("query audit events: %v", err)
+	}
+	events := append([]*store.AuditEvent(nil), res.Events...)
+	slices.Reverse(events)
+	return events
+}
+
+type insertedAuditRow struct {
+	EventType string
+	ActorID   string
+}
+
+func (h *testHarness) auditRowsInInsertOrder() []insertedAuditRow {
+	h.t.Helper()
+	db, err := sql.Open("sqlite", "file:"+h.dbPath+"?mode=ro")
+	if err != nil {
+		h.t.Fatalf("open sqlite for audit rows: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := db.Query("SELECT event_type, actor_id FROM audit_events ORDER BY rowid ASC")
+	if err != nil {
+		h.t.Fatalf("query audit_events: %v", err)
+	}
+	defer rows.Close()
+	var out []insertedAuditRow
+	for rows.Next() {
+		var r insertedAuditRow
+		if err := rows.Scan(&r.EventType, &r.ActorID); err != nil {
+			h.t.Fatalf("scan audit_events row: %v", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		h.t.Fatalf("iterate audit_events rows: %v", err)
+	}
+	return out
+}
+
+func (h *testHarness) countRows(table string) int {
+	h.t.Helper()
+	db, err := sql.Open("sqlite", "file:"+h.dbPath+"?mode=ro")
+	if err != nil {
+		h.t.Fatalf("open sqlite for count: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
+		h.t.Fatalf("count rows in %s: %v", table, err)
+	}
+	return count
 }
 
 func (h *testHarness) doJSON(method, path, bearer string, body any) (*http.Response, []byte) {
@@ -176,10 +245,7 @@ func TestAdminAgentLifecycleAndAuth(t *testing.T) {
 		t.Fatalf("expected 200 revoking agent, got %d: %s", resp.StatusCode, string(body))
 	}
 
-	events, err := h.db.AuditEvent.Query().Order(ent.Asc(auditevent.FieldCreatedAt)).All(context.Background())
-	if err != nil {
-		t.Fatalf("query audit events: %v", err)
-	}
+	events := h.auditRowsInInsertOrder()
 	if len(events) != 2 || events[0].EventType != "agent.created" || events[1].EventType != "agent.revoked" {
 		t.Fatalf("expected [agent.created, agent.revoked], got %+v", events)
 	}
@@ -258,10 +324,7 @@ func TestAutoApprovedAccessRequestAndRevokedAgentRejection(t *testing.T) {
 	}
 
 	// Verify request.created and request.auto_approved Audit Events were written.
-	events, err := h.db.AuditEvent.Query().Order(ent.Asc(auditevent.FieldCreatedAt)).All(context.Background())
-	if err != nil {
-		t.Fatalf("query audit events: %v", err)
-	}
+	events := h.auditRowsInInsertOrder()
 	var types []string
 	for _, ev := range events {
 		types = append(types, ev.EventType)
@@ -369,10 +432,7 @@ func TestRedeemOneShotGrantJITAndZeroSecretsAtRest(t *testing.T) {
 	}
 
 	// Verify grant.redeemed Audit Event exists and SQLite contains zero plaintext secrets.
-	events, err := h.db.AuditEvent.Query().Where(auditevent.EventTypeEQ("grant.redeemed")).All(context.Background())
-	if err != nil {
-		t.Fatalf("query grant.redeemed audit events: %v", err)
-	}
+	events := h.auditEventsAsc("grant.redeemed")
 	if len(events) != 1 {
 		t.Fatalf("expected 1 grant.redeemed audit event, got %d", len(events))
 	}
@@ -424,10 +484,7 @@ func TestRedeemConcurrentRaceSingleWinner(t *testing.T) {
 		t.Fatalf("expected 1 OK and %d Conflict, got %d OK and %d Conflict", workers-1, okCount, conflictCount)
 	}
 
-	events, err := h.db.AuditEvent.Query().Where(auditevent.EventTypeEQ("grant.redeemed")).All(context.Background())
-	if err != nil {
-		t.Fatalf("query grant.redeemed audit events: %v", err)
-	}
+	events := h.auditEventsAsc("grant.redeemed")
 	if len(events) != 1 {
 		t.Fatalf("expected exactly 1 grant.redeemed event, got %d", len(events))
 	}
@@ -450,10 +507,7 @@ func TestRedeemExpiredGrantReturnsConflict(t *testing.T) {
 		t.Fatalf("expected 409 for expired grant, got %d: %s", resp.StatusCode, string(body))
 	}
 
-	count, err := h.db.AuditEvent.Query().Where(auditevent.EventTypeEQ("grant.redeemed")).Count(context.Background())
-	if err != nil {
-		t.Fatalf("count grant.redeemed: %v", err)
-	}
+	count := len(h.auditEventsAsc("grant.redeemed"))
 	if count != 0 {
 		t.Fatalf("expected 0 grant.redeemed events on expired grant, got %d", count)
 	}
@@ -475,10 +529,7 @@ func TestRedeemProviderErrorReturns502WithoutBurningGrant(t *testing.T) {
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expected 502 on secret provider outage, got %d: %s", resp.StatusCode, string(body))
 	}
-	count, err := h.db.AuditEvent.Query().Where(auditevent.EventTypeEQ("grant.redeemed")).Count(context.Background())
-	if err != nil {
-		t.Fatalf("count grant.redeemed: %v", err)
-	}
+	count := len(h.auditEventsAsc("grant.redeemed"))
 	if count != 0 {
 		t.Fatalf("expected 0 grant.redeemed events after provider outage, got %d", count)
 	}
@@ -590,7 +641,7 @@ func TestClientIPExtractedFromXFFBehindTrustedProxy(t *testing.T) {
 	directReq.Header.Set("Content-Type", "application/json")
 	directReq.Header.Set("X-Forwarded-For", "203.0.113.99")
 	rec := httptest.NewRecorder()
-	h.broker.Handler().ServeHTTP(rec, directReq)
+	h.apiSrv.Handler().ServeHTTP(rec, directReq)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("expected 201 for direct request, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -608,7 +659,7 @@ func TestClientIPExtractedFromXFFBehindTrustedProxy(t *testing.T) {
 	noXFFReq.Header.Set("Authorization", "Bearer "+apiKey)
 	noXFFReq.Header.Set("Content-Type", "application/json")
 	recNoXFF := httptest.NewRecorder()
-	h.broker.Handler().ServeHTTP(recNoXFF, noXFFReq)
+	h.apiSrv.Handler().ServeHTTP(recNoXFF, noXFFReq)
 	if recNoXFF.Code != http.StatusCreated {
 		t.Fatalf("expected 201 for no-XFF request, got %d: %s", recNoXFF.Code, recNoXFF.Body.String())
 	}

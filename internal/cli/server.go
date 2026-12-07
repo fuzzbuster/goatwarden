@@ -12,13 +12,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
-	"github.com/goatwarden/goatwarden/internal/ent"
 	"github.com/goatwarden/goatwarden/internal/notifier"
 	"github.com/goatwarden/goatwarden/internal/provider"
 	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/store/entstore"
 	"github.com/goatwarden/goatwarden/internal/webui"
 	"github.com/spf13/cobra"
 )
@@ -51,23 +52,23 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 	ctx, stop := signal.NotifyContext(parentCtx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	db, err := store.OpenSQLite(ctx, cfg.Database.Path)
+	st, err := entstore.OpenSQLite(ctx, cfg.Database.Path)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = db.Close() }()
+	defer func() { _ = st.Close() }()
 
 	clk := clock.RealClock{}
-	b, err := BuildBroker(cfg, db, clk, logger)
+	srv, err := BuildServer(cfg, st, clk, logger)
 	if err != nil {
 		return err
 	}
 
-	b.StartExpiryLoop(ctx, time.Second)
+	srv.Service().StartExpiryLoop(ctx, time.Second)
 
 	httpServer := &http.Server{
 		Addr:              cfg.Server.ListenAddr,
-		Handler:           b.Handler(),
+		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -91,8 +92,9 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 	}
 }
 
-// BuildBroker constructs a Goatwarden Broker from YAML config and mounts the embedded HTMX Web UI.
-func BuildBroker(cfg *config.Config, db *ent.Client, clk clock.Clock, logger *slog.Logger) (*broker.Broker, error) {
+// BuildServer constructs a Goatwarden Broker domain Service, wraps it in the
+// Echo REST API Server, and mounts the embedded HTMX Web UI.
+func BuildServer(cfg *config.Config, st store.Store, clk clock.Clock, logger *slog.Logger) (*api.Server, error) {
 	secretProvider, err := BuildSecretProvider(cfg.Provider, clk)
 	if err != nil {
 		return nil, err
@@ -108,8 +110,8 @@ func BuildBroker(cfg *config.Config, db *ent.Client, clk clock.Clock, logger *sl
 		return nil, err
 	}
 
-	b, err := broker.New(broker.Options{
-		DB:                db,
+	svc, err := broker.New(broker.Options{
+		Store:             st,
 		Provider:          secretProvider,
 		Policy:            policyEngine,
 		Namespaces:        cfg.Provider.ConfiguredNamespaces(),
@@ -125,8 +127,13 @@ func BuildBroker(cfg *config.Config, db *ent.Client, clk clock.Clock, logger *sl
 		return nil, err
 	}
 
+	srv, err := api.New(svc, api.Options{Logger: logger})
+	if err != nil {
+		return nil, err
+	}
+
 	cookieSecure := cfg.Web.IsCookieSecure()
-	if err := webui.Register(b, webui.Options{
+	if err := webui.Register(srv, webui.Options{
 		SessionSecret: cfg.Web.SessionSecret,
 		CookieSecure:  &cookieSecure,
 		SessionTTL:    cfg.Web.SessionTTL,
@@ -135,7 +142,7 @@ func BuildBroker(cfg *config.Config, db *ent.Client, clk clock.Clock, logger *sl
 		return nil, err
 	}
 
-	return b, nil
+	return srv, nil
 }
 
 // BuildSecretProvider constructs the configured SecretProvider implementation from YAML config.

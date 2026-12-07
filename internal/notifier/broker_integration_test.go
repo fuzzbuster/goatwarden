@@ -18,12 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
 	"github.com/goatwarden/goatwarden/internal/notifier"
 	"github.com/goatwarden/goatwarden/internal/provider"
-	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/store/entstore"
 )
 
 type syncBuffer struct {
@@ -76,11 +77,11 @@ policy:
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "goatwarden-notifier.db")
-	db, err := store.OpenSQLite(context.Background(), dbPath)
+	st, err := entstore.OpenSQLite(context.Background(), dbPath)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 
 	mem := provider.NewMemoryProvider(map[string]map[string]string{
 		"dev":  {"REDIS_URL": "redis://dev.local:6379"},
@@ -90,8 +91,8 @@ policy:
 	approverToken := "appr_notifier_test_token_12345"
 	logger := slog.New(slog.NewJSONHandler(logBuf, nil))
 
-	b, err := broker.New(broker.Options{
-		DB:                db,
+	svc, err := broker.New(broker.Options{
+		Store:             st,
 		Provider:          mem,
 		Policy:            engine,
 		Namespaces:        []string{"dev", "prod"},
@@ -107,7 +108,12 @@ policy:
 		t.Fatalf("broker.New: %v", err)
 	}
 
-	srv := httptest.NewServer(b.Handler())
+	apiSrv, err := api.New(svc, api.Options{Logger: logger})
+	if err != nil {
+		t.Fatalf("api.New: %v", err)
+	}
+
+	srv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(srv.Close)
 
 	// Create an Agent via Admin REST API seam.

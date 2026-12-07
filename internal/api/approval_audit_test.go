@@ -1,4 +1,4 @@
-package broker_test
+package api_test
 
 import (
 	"context"
@@ -17,12 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
-	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
 	"github.com/goatwarden/goatwarden/internal/provider"
-	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/store/entstore"
 )
 
 const testSecondApproverToken = "appr_second_secret_token_9876543210"
@@ -68,7 +68,7 @@ func (n *stubPendingNotifier) Events() []broker.PendingRequestEvent {
 
 type approvalHarness struct {
 	*testHarness
-	broker   *broker.Broker
+	broker   *broker.Service
 	notifier *stubPendingNotifier
 }
 
@@ -85,11 +85,11 @@ func newApprovalHarness(t *testing.T, policyYAML string, secrets map[string]map[
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "goatwarden-approval.db")
-	db, err := store.OpenSQLite(context.Background(), dbPath)
+	st, err := entstore.OpenSQLite(context.Background(), dbPath)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 
 	namespaces := make([]string, 0, len(secrets))
 	for ns := range secrets {
@@ -102,8 +102,8 @@ func newApprovalHarness(t *testing.T, policyYAML string, secrets map[string]map[
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	notifier := newStubPendingNotifier()
 
-	b, err := broker.New(broker.Options{
-		DB:         db,
+	svc, err := broker.New(broker.Options{
+		Store:      st,
 		Provider:   mem,
 		Policy:     engine,
 		Namespaces: namespaces,
@@ -123,19 +123,26 @@ func newApprovalHarness(t *testing.T, policyYAML string, secrets map[string]map[
 		t.Fatalf("create broker: %v", err)
 	}
 
-	srv := httptest.NewServer(b.Handler())
+	apiSrv, err := api.New(svc, api.Options{Logger: logger})
+	if err != nil {
+		t.Fatalf("create api server: %v", err)
+	}
+
+	srv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(srv.Close)
 
 	return &approvalHarness{
 		testHarness: &testHarness{
 			t:        t,
+			broker:   svc,
+			apiSrv:   apiSrv,
 			server:   srv,
-			db:       db,
+			store:    st,
 			dbPath:   dbPath,
 			provider: mem,
 			clock:    clk,
 		},
-		broker:   b,
+		broker:   svc,
 		notifier: notifier,
 	}
 }
@@ -474,10 +481,7 @@ func TestApprovalAtomicCASConcurrencyAndDuplicateClicks(t *testing.T) {
 	}
 
 	// Verify exactly 1 Grant exists for req1 and 1 request.approved Audit Event.
-	grantCount, err := h.db.Grant.Query().Count(context.Background())
-	if err != nil {
-		t.Fatalf("count grants: %v", err)
-	}
+	grantCount := h.countRows("grants")
 	if grantCount != 1 {
 		t.Fatalf("expected exactly 1 grant after concurrent approvals, got %d", grantCount)
 	}
@@ -635,17 +639,11 @@ func TestPendingRequestExpiryTTLCapAndSingleAuditEvent(t *testing.T) {
 	wg.Wait()
 
 	// Exactly 2 request.expired Audit Events total (one for reqShort, one for reqDefault), zero Grants issued.
-	expiredEvents, err := h.db.AuditEvent.Query().Where(auditevent.EventTypeEQ("request.expired")).All(context.Background())
-	if err != nil {
-		t.Fatalf("query request.expired events: %v", err)
-	}
+	expiredEvents := h.auditEventsAsc("request.expired")
 	if len(expiredEvents) != 2 {
 		t.Fatalf("expected exactly 2 request.expired audit events, got %d", len(expiredEvents))
 	}
-	grantCount, err := h.db.Grant.Query().Count(context.Background())
-	if err != nil {
-		t.Fatalf("count grants: %v", err)
-	}
+	grantCount := h.countRows("grants")
 	if grantCount != 0 {
 		t.Fatalf("expected 0 grants for expired requests, got %d", grantCount)
 	}
@@ -879,10 +877,7 @@ func TestRequestCompletionCallbackAndZeroOutputPersistence(t *testing.T) {
 		t.Fatalf("expected 200 reporting command completion, got %d: %s", resp.StatusCode, string(body))
 	}
 
-	events, err := h.db.AuditEvent.Query().Where(auditevent.EventTypeEQ("command.completed")).All(context.Background())
-	if err != nil {
-		t.Fatalf("query command.completed events: %v", err)
-	}
+	events := h.auditEventsAsc("command.completed")
 	if len(events) != 1 {
 		t.Fatalf("expected 1 command.completed event, got %d", len(events))
 	}
@@ -890,7 +885,7 @@ func TestRequestCompletionCallbackAndZeroOutputPersistence(t *testing.T) {
 	if ev.ActorID != agentID || ev.RequestID == nil || *ev.RequestID != req.ID || ev.GrantID == nil || *ev.GrantID == "" {
 		t.Fatalf("unexpected command.completed identifiers: %+v", ev)
 	}
-	if ev.ExitCode == nil || *ev.ExitCode != 2 || ev.DurationMs == nil || *ev.DurationMs != 1842 {
+	if ev.ExitCode == nil || *ev.ExitCode != 2 || ev.DurationMS == nil || *ev.DurationMS != 1842 {
 		t.Fatalf("unexpected command.completed exit_code/duration_ms: %+v", ev)
 	}
 

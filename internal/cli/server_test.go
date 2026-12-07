@@ -19,7 +19,7 @@ import (
 	"github.com/goatwarden/goatwarden/internal/cli"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
-	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/store/entstore"
 )
 
 func TestBuildSecretProviderSelectsInfisicalFromYAMLConfig(t *testing.T) {
@@ -138,19 +138,19 @@ provider:
 		t.Fatalf("config.Parse: %v", err)
 	}
 
-	db, err := store.OpenSQLite(context.Background(), filepath.Join(t.TempDir(), "server-wire.db"))
+	st, err := entstore.OpenSQLite(context.Background(), filepath.Join(t.TempDir(), "server-wire.db"))
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	b, err := cli.BuildBroker(cfg, db, clock.RealClock{}, logger)
+	apiSrv, err := cli.BuildServer(cfg, st, clock.RealClock{}, logger)
 	if err != nil {
-		t.Fatalf("BuildBroker: %v", err)
+		t.Fatalf("BuildServer: %v", err)
 	}
 
-	srv := httptest.NewServer(b.Handler())
+	srv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(srv.Close)
 
 	noRedirect := &http.Client{

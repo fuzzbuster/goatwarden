@@ -18,7 +18,7 @@ import (
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
 	"github.com/goatwarden/goatwarden/internal/policy"
-	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/store/entstore"
 	"gopkg.in/yaml.v3"
 )
 
@@ -84,19 +84,19 @@ func TestSampleBrokerConfigBootsRealBroker(t *testing.T) {
 	}
 
 	// Boot a real Broker backed by a temporary SQLite database using the sample config.
-	db, err := store.OpenSQLite(context.Background(), filepath.Join(t.TempDir(), "goatwarden.db"))
+	st, err := entstore.OpenSQLite(context.Background(), filepath.Join(t.TempDir(), "goatwarden.db"))
 	if err != nil {
-		t.Fatalf("store.OpenSQLite failed: %v", err)
+		t.Fatalf("entstore.OpenSQLite failed: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	b, err := cli.BuildBroker(cfg, db, clock.RealClock{}, logger)
+	apiSrv, err := cli.BuildServer(cfg, st, clock.RealClock{}, logger)
 	if err != nil {
-		t.Fatalf("cli.BuildBroker failed with sample config: %v", err)
+		t.Fatalf("cli.BuildServer failed with sample config: %v", err)
 	}
 
-	srv := httptest.NewServer(b.Handler())
+	srv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(srv.Close)
 
 	// 1. /healthz responds 200 OK.

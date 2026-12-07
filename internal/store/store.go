@@ -1,0 +1,56 @@
+package store
+
+import (
+	"context"
+	"time"
+)
+
+// Repository defines persistence operations usable both directly on a Store
+// and inside an atomic write transaction passed to Store.RunInTx.
+type Repository interface {
+	// Agents
+	CreateAgent(ctx context.Context, params CreateAgentParams) (*Agent, error)
+	GetAgentByID(ctx context.Context, id string) (*Agent, error)
+	GetAgentByKeyHash(ctx context.Context, keyHash string) (*Agent, error)
+	ListAgents(ctx context.Context) ([]*Agent, error)
+	// RevokeAgent marks an Agent revoked if not already revoked, returning the
+	// current Agent state and whether this call transitioned it from active to revoked.
+	RevokeAgent(ctx context.Context, id string, revokedAt time.Time) (*Agent, bool, error)
+
+	// Access Requests
+	CreateAccessRequest(ctx context.Context, params CreateAccessRequestParams) (*AccessRequest, error)
+	GetAccessRequest(ctx context.Context, id string) (*AccessRequest, error)
+	GetOwnedAccessRequest(ctx context.Context, id, agentID string) (*AccessRequest, error)
+	ListAccessRequests(ctx context.Context, status *AccessRequestStatus) ([]*AccessRequest, error)
+	ListDuePendingRequestIDs(ctx context.Context, now time.Time) ([]string, error)
+	CASExpireAccessRequest(ctx context.Context, id string, now time.Time) (bool, error)
+	CASDecideAccessRequest(
+		ctx context.Context,
+		id string,
+		targetStatus AccessRequestStatus,
+		approverID string,
+		note *string,
+		now time.Time,
+	) (bool, error)
+	CASConsumeAccessRequest(ctx context.Context, id string) (bool, error)
+
+	// Grants
+	CreateGrant(ctx context.Context, params CreateGrantParams) (*Grant, error)
+	GetLatestGrantForRequest(ctx context.Context, requestID, agentID string) (*Grant, error)
+	CASConsumeOneShotGrant(ctx context.Context, grantID string, now time.Time) (bool, error)
+
+	// Audit Events
+	CreateAuditEvent(ctx context.Context, params CreateAuditEventParams) (*AuditEvent, error)
+	QueryAuditEvents(ctx context.Context, filter AuditQueryFilter) (*AuditQueryResult, error)
+}
+
+// Store is the top-level persistence boundary for the Goatwarden Broker.
+type Store interface {
+	Repository
+	// RunInTx executes fn inside an atomic write transaction (BEGIN IMMEDIATE on SQLite).
+	// Returning a non-nil error rolls back the transaction.
+	RunInTx(ctx context.Context, fn func(ctx context.Context, tx Repository) error) error
+	// AppliedMigrations returns the ordered list of versioned schema migrations applied.
+	AppliedMigrations(ctx context.Context) ([]MigrationRecord, error)
+	Close() error
+}

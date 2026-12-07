@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/labstack/echo/v4"
 )
@@ -26,7 +27,7 @@ type Options struct {
 
 // UI serves server-rendered HTMX pages and embedded static assets for Approvers.
 type UI struct {
-	broker       *broker.Broker
+	broker       *broker.Service
 	codec        *sessionCodec
 	cookieSecure bool
 	sessionTTL   time.Duration
@@ -42,11 +43,11 @@ type basePageData struct {
 	CSRFToken  string
 }
 
-// Register mounts the embedded HTMX Web UI and static assets onto the Broker's Echo router
-// and enables Web session cookie + CSRF authentication on Approver/Admin REST endpoints.
-func Register(b *broker.Broker, opts Options) error {
-	if b == nil {
-		return fmt.Errorf("webui requires non-nil broker")
+// Register mounts the embedded HTMX Web UI and static assets onto the API Server's
+// Echo router and enables Web session cookie + CSRF authentication on Approver/Admin REST endpoints.
+func Register(srv *api.Server, opts Options) error {
+	if srv == nil || srv.Service() == nil {
+		return fmt.Errorf("webui requires non-nil api server and broker service")
 	}
 
 	cookieSecure := true
@@ -73,7 +74,7 @@ func Register(b *broker.Broker, opts Options) error {
 	}
 
 	ui := &UI{
-		broker:       b,
+		broker:       srv.Service(),
 		codec:        codec,
 		cookieSecure: cookieSecure,
 		sessionTTL:   sessionTTL,
@@ -82,8 +83,8 @@ func Register(b *broker.Broker, opts Options) error {
 		partials:     partials,
 	}
 
-	b.SetApproverSessionAuth(ui.authenticateRESTSession)
-	ui.registerRoutes(b.Echo())
+	srv.SetApproverSessionAuth(ui.authenticateRESTSession)
+	ui.registerRoutes(srv.Echo())
 	return nil
 }
 

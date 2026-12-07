@@ -23,19 +23,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/cli"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
 	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
-	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/store/entstore"
 )
 
 type cliTestEnv struct {
 	t             *testing.T
 	server        *httptest.Server
-	broker        *broker.Broker
+	broker        *broker.Service
+	apiSrv        *api.Server
 	provider      *provider.MemoryProvider
 	approverToken string
 	agentID       string
@@ -96,17 +98,17 @@ func newCLITestEnv(t *testing.T, opts testBrokerOpts) *cliTestEnv {
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "broker.db")
-	db, err := store.OpenSQLite(context.Background(), dbPath)
+	st, err := entstore.OpenSQLite(context.Background(), dbPath)
 	if err != nil {
-		t.Fatalf("store.OpenSQLite: %v", err)
+		t.Fatalf("entstore.OpenSQLite: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 
 	memProv := provider.NewMemoryProvider(opts.secrets)
 	approverToken := "approver-test-token-123"
 
-	b, err := broker.New(broker.Options{
-		DB:                db,
+	svc, err := broker.New(broker.Options{
+		Store:             st,
 		Provider:          memProv,
 		Policy:            eng,
 		Namespaces:        opts.namespaces,
@@ -119,7 +121,12 @@ func newCLITestEnv(t *testing.T, opts testBrokerOpts) *cliTestEnv {
 		t.Fatalf("broker.New: %v", err)
 	}
 
-	handler := b.Handler()
+	apiSrv, err := api.New(svc, api.Options{})
+	if err != nil {
+		t.Fatalf("api.New: %v", err)
+	}
+
+	handler := apiSrv.Handler()
 	if opts.onRequest != nil {
 		base := handler
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -134,7 +141,8 @@ func newCLITestEnv(t *testing.T, opts testBrokerOpts) *cliTestEnv {
 	env := &cliTestEnv{
 		t:             t,
 		server:        srv,
-		broker:        b,
+		broker:        svc,
+		apiSrv:        apiSrv,
 		provider:      memProv,
 		approverToken: approverToken,
 	}
@@ -953,7 +961,7 @@ func TestCLIRunChildExitCodeSignalForwardingAndBestEffortComplete(t *testing.T) 
 				http.Error(w, `{"error":"internal_error","message":"simulated failure"}`, http.StatusInternalServerError)
 				return
 			}
-			baseEnv.broker.Handler().ServeHTTP(w, r)
+			baseEnv.apiSrv.Handler().ServeHTTP(w, r)
 		}))
 		defer failCompleteSrv.Close()
 

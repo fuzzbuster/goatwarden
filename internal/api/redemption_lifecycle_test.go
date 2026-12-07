@@ -1,4 +1,4 @@
-package broker_test
+package api_test
 
 import (
 	"context"
@@ -8,9 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
-	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
-	"github.com/goatwarden/goatwarden/internal/ent/grant"
 	"github.com/goatwarden/goatwarden/internal/provider"
 )
 
@@ -38,7 +37,11 @@ func TestRedemptionRevalidatesBeforeCommitting(t *testing.T) {
 			requestID := h.createAutoApprovedRequest(key, []string{"prod/KEY"})
 			path := "/v1/requests/" + requestID + "/redeem"
 			p := gatedSecretProvider{h.provider, make(chan struct{}), make(chan struct{})}
-			b, err := broker.New(broker.Options{DB: h.db, Provider: p, Clock: h.clock})
+			svc, err := broker.New(broker.Options{Store: h.store, Provider: p, Clock: h.clock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			apiSrv, err := api.New(svc, api.Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -53,7 +56,7 @@ func TestRedemptionRevalidatesBeforeCommitting(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				b.Handler().ServeHTTP(rec, req)
+				apiSrv.Handler().ServeHTTP(rec, req)
 			}()
 
 			select {
@@ -63,7 +66,7 @@ func TestRedemptionRevalidatesBeforeCommitting(t *testing.T) {
 			}
 			assertUnused := func() {
 				t.Helper()
-				g, err := h.db.Grant.Query().Where(grant.RequestIDEQ(requestID)).Only(ctx)
+				g, err := h.store.GetLatestGrantForRequest(ctx, requestID, agentID)
 				if err != nil || g.RemainingUses != 1 || g.ConsumedAt != nil {
 					t.Fatalf("expected unconsumed Grant, got %v (err=%v)", g, err)
 				}
@@ -89,9 +92,8 @@ func TestRedemptionRevalidatesBeforeCommitting(t *testing.T) {
 				t.Fatalf("expected no redemption after %s, got HTTP %d", name, rec.Code)
 			}
 			assertUnused()
-			count, err := h.db.AuditEvent.Query().Where(auditevent.EventTypeEQ("grant.redeemed")).Count(ctx)
-			if err != nil || count != 0 {
-				t.Fatalf("expected no redemption Audit Event, got %d (err=%v)", count, err)
+			if count := len(h.auditEventsAsc("grant.redeemed")); count != 0 {
+				t.Fatalf("expected no redemption Audit Event, got %d", count)
 			}
 		})
 	}

@@ -17,11 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
 	"github.com/goatwarden/goatwarden/internal/provider"
-	"github.com/goatwarden/goatwarden/internal/store"
+	"github.com/goatwarden/goatwarden/internal/store/entstore"
 	"github.com/goatwarden/goatwarden/internal/webui"
 )
 
@@ -50,7 +51,7 @@ policy:
 type webHarness struct {
 	t      *testing.T
 	server *httptest.Server
-	broker *broker.Broker
+	broker *broker.Service
 	clock  *clock.FakeClock
 }
 
@@ -67,11 +68,11 @@ func newWebHarness(t *testing.T, cookieSecure bool, sessionTTL time.Duration) *w
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "goatwarden-webui.db")
-	db, err := store.OpenSQLite(context.Background(), dbPath)
+	st, err := entstore.OpenSQLite(context.Background(), dbPath)
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = st.Close() })
 
 	secrets := map[string]map[string]string{
 		"prod": {
@@ -91,8 +92,8 @@ func newWebHarness(t *testing.T, cookieSecure bool, sessionTTL time.Duration) *w
 	clk := clock.NewFake(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
-	b, err := broker.New(broker.Options{
-		DB:         db,
+	svc, err := broker.New(broker.Options{
+		Store:      st,
 		Provider:   provider.NewMemoryProvider(secrets),
 		Policy:     engine,
 		Namespaces: namespaces,
@@ -110,7 +111,12 @@ func newWebHarness(t *testing.T, cookieSecure bool, sessionTTL time.Duration) *w
 		t.Fatalf("create broker: %v", err)
 	}
 
-	if err := webui.Register(b, webui.Options{
+	apiSrv, err := api.New(svc, api.Options{Logger: logger})
+	if err != nil {
+		t.Fatalf("create api server: %v", err)
+	}
+
+	if err := webui.Register(apiSrv, webui.Options{
 		SessionSecret: testSessionSecret,
 		CookieSecure:  &cookieSecure,
 		SessionTTL:    sessionTTL,
@@ -119,13 +125,13 @@ func newWebHarness(t *testing.T, cookieSecure bool, sessionTTL time.Duration) *w
 		t.Fatalf("register webui: %v", err)
 	}
 
-	srv := httptest.NewServer(b.Handler())
+	srv := httptest.NewServer(apiSrv.Handler())
 	t.Cleanup(srv.Close)
 
 	return &webHarness{
 		t:      t,
 		server: srv,
-		broker: b,
+		broker: svc,
 		clock:  clk,
 	}
 }

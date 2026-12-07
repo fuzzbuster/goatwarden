@@ -1,0 +1,189 @@
+package store
+
+import "time"
+
+// AccessRequestMode distinguishes CLI execution requests from direct programmatic API requests.
+type AccessRequestMode string
+
+const (
+	AccessRequestModeCLI AccessRequestMode = "cli"
+	AccessRequestModeAPI AccessRequestMode = "api"
+)
+
+// AccessRequestStatus represents the lifecycle state of an Access Request.
+type AccessRequestStatus string
+
+const (
+	AccessRequestStatusPending  AccessRequestStatus = "pending"
+	AccessRequestStatusApproved AccessRequestStatus = "approved"
+	AccessRequestStatusDenied   AccessRequestStatus = "denied"
+	AccessRequestStatusExpired  AccessRequestStatus = "expired"
+	AccessRequestStatusConsumed AccessRequestStatus = "consumed"
+)
+
+// GrantMode identifies whether a Grant is single-use (one_shot) or time-bounded reusable (lease).
+type GrantMode string
+
+const (
+	GrantModeOneShot GrantMode = "one_shot"
+	GrantModeLease   GrantMode = "lease"
+)
+
+// AuditActorType classifies who initiated an Audit Event.
+type AuditActorType string
+
+const (
+	AuditActorTypeAgent    AuditActorType = "agent"
+	AuditActorTypeApprover AuditActorType = "approver"
+	AuditActorTypeSystem   AuditActorType = "system"
+)
+
+// Agent is the pure domain persistence model for an authenticated Agent.
+type Agent struct {
+	ID        string
+	Name      string
+	Tags      []string
+	KeyPrefix string
+	KeyHash   string
+	RevokedAt *time.Time
+	CreatedAt time.Time
+}
+
+// Grant is the pure domain persistence model for an authorization Grant.
+type Grant struct {
+	ID                  string
+	RequestID           string
+	AgentID             string
+	Mode                GrantMode
+	ScopeSecretRefs     []string
+	ScopeCommandPattern *string
+	MaxUses             int
+	RemainingUses       int
+	ExpiresAt           time.Time
+	ConsumedAt          *time.Time
+	CreatedAt           time.Time
+}
+
+// AccessRequest is the pure domain persistence model for an Agent's Access Request.
+type AccessRequest struct {
+	ID           string
+	AgentID      string
+	Agent        *Agent
+	SecretRefs   []string
+	Mode         AccessRequestMode
+	Command      []string
+	Action       *string
+	Reason       *string
+	Status       AccessRequestStatus
+	ApproverID   *string
+	DecisionNote *string
+	ClientIP     string
+	ExpiresAt    time.Time
+	DecidedAt    *time.Time
+	CreatedAt    time.Time
+	LatestGrant  *Grant
+}
+
+// AuditEvent is the pure domain persistence model for an immutable Audit Event.
+type AuditEvent struct {
+	ID              string
+	EventType       string
+	ActorType       AuditActorType
+	ActorID         string
+	RequestID       *string
+	GrantID         *string
+	SecretRefs      []string
+	CommandOrAction *string
+	Reason          *string
+	Decision        *string
+	ExitCode        *int
+	DurationMS      *int64
+	ClientIP        *string
+	Metadata        map[string]any
+	CreatedAt       time.Time
+}
+
+// MigrationRecord describes a schema migration applied to the database.
+type MigrationRecord struct {
+	Version   int
+	Name      string
+	AppliedAt time.Time
+}
+
+// CreateAgentParams holds fields required to insert a new Agent.
+type CreateAgentParams struct {
+	ID        string
+	Name      string
+	Tags      []string
+	KeyPrefix string
+	KeyHash   string
+	CreatedAt time.Time
+}
+
+// CreateAccessRequestParams holds fields required to insert a new Access Request.
+type CreateAccessRequestParams struct {
+	ID         string
+	AgentID    string
+	SecretRefs []string
+	Mode       AccessRequestMode
+	Command    []string
+	Action     *string
+	Reason     *string
+	Status     AccessRequestStatus
+	ApproverID *string
+	ClientIP   string
+	ExpiresAt  time.Time
+	DecidedAt  *time.Time
+	CreatedAt  time.Time
+}
+
+// CreateGrantParams holds fields required to insert a new Grant.
+type CreateGrantParams struct {
+	ID                  string
+	RequestID           string
+	AgentID             string
+	Mode                GrantMode
+	ScopeSecretRefs     []string
+	ScopeCommandPattern *string
+	MaxUses             int
+	RemainingUses       int
+	ExpiresAt           time.Time
+	CreatedAt           time.Time
+}
+
+// CreateAuditEventParams holds fields required to insert an immutable Audit Event.
+type CreateAuditEventParams struct {
+	ID              string
+	EventType       string
+	ActorType       AuditActorType
+	ActorID         string
+	RequestID       *string
+	GrantID         *string
+	SecretRefs      []string
+	CommandOrAction *string
+	Reason          *string
+	Decision        *string
+	ExitCode        *int
+	DurationMS      *int64
+	ClientIP        *string
+	Metadata        map[string]any
+	CreatedAt       time.Time
+}
+
+// AuditQueryFilter specifies filtering and pagination parameters for querying Audit Events.
+type AuditQueryFilter struct {
+	Agent      string
+	SecretRef  string
+	EventTypes []string
+	RequestID  string
+	From       *time.Time
+	To         *time.Time
+	Limit      int
+	Offset     int
+}
+
+// AuditQueryResult returns a page of matching Audit Events and total match count.
+type AuditQueryResult struct {
+	Events []*AuditEvent
+	Total  int
+}
