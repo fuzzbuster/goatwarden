@@ -16,4 +16,14 @@
 </nav>
 
 {{template "approvals_list_partial" .}}
+<script>
+(function () {
+  if (typeof EventSource === "undefined") return;
+  var es = new EventSource("/approvals/events");
+  es.addEventListener("approval_update", function () {
+    document.body.dispatchEvent(new CustomEvent("gw:approval-update"));
+  });
+  window.addEventListener("beforeunload", function () { es.close(); });
+})();
+</script>
 {{end}}

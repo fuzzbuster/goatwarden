@@ -65,7 +65,17 @@ func (s *Server) handleCreateRequest(c echo.Context) error {
 		ClientIP:   c.RealIP(),
 	})
 	if err != nil {
+		var rlErr *broker.RateLimitError
 		switch {
+		case errors.As(err, &rlErr):
+			secs := int(rlErr.RetryAfter.Seconds())
+			if secs < 1 {
+				secs = 1
+			}
+			c.Response().Header().Set("Retry-After", strconv.Itoa(secs))
+			return writeError(c, http.StatusTooManyRequests, "rate_limited", err.Error())
+		case errors.Is(err, broker.ErrTooManyPending):
+			return writeError(c, http.StatusTooManyRequests, "too_many_pending", err.Error())
 		case errors.Is(err, broker.ErrInvalidInput):
 			return writeError(c, http.StatusBadRequest, "invalid_request", err.Error())
 		case errors.Is(err, broker.ErrPolicyDenied):
@@ -151,6 +161,8 @@ func (s *Server) handleCompleteRequest(c echo.Context) error {
 			return writeError(c, http.StatusBadRequest, "invalid_request", err.Error())
 		case errors.Is(err, broker.ErrNotFound):
 			return writeError(c, http.StatusNotFound, "not_found", "access request not found")
+		case errors.Is(err, broker.ErrAlreadyCompleted):
+			return writeError(c, http.StatusConflict, "already_completed", err.Error())
 		case errors.Is(err, broker.ErrConflict):
 			return writeError(c, http.StatusConflict, "invalid_state", err.Error())
 		default:

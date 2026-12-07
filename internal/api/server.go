@@ -4,22 +4,27 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/labstack/echo/v4"
 )
 
+const defaultSSEKeepalive = 15 * time.Second
+
 // Options configures the Echo REST API Server wrapping a Broker Service.
 type Options struct {
-	Logger *slog.Logger
+	Logger       *slog.Logger
+	SSEKeepalive time.Duration
 }
 
 // Server exposes the Goatwarden Broker's REST HTTP API over Echo v4.
 type Server struct {
-	echo        *echo.Echo
-	svc         *broker.Service
-	logger      *slog.Logger
-	sessionAuth ApproverSessionAuthenticator
+	echo         *echo.Echo
+	svc          *broker.Service
+	logger       *slog.Logger
+	sseKeepalive time.Duration
+	sessionAuth  ApproverSessionAuthenticator
 }
 
 type apiError struct {
@@ -46,10 +51,16 @@ func New(svc *broker.Service, opts Options) (*Server, error) {
 		echo.TrustPrivateNet(true),
 	)
 
+	keepalive := opts.SSEKeepalive
+	if keepalive <= 0 {
+		keepalive = defaultSSEKeepalive
+	}
+
 	s := &Server{
-		echo:   e,
-		svc:    svc,
-		logger: logger,
+		echo:         e,
+		svc:          svc,
+		logger:       logger,
+		sseKeepalive: keepalive,
 	}
 	s.registerRoutes()
 	return s, nil
@@ -67,17 +78,20 @@ func (s *Server) registerRoutes() {
 
 	approvals := s.echo.Group("/v1/approvals", s.requireApprover)
 	approvals.GET("", s.handleListApprovals)
+	approvals.GET("/events", s.handleApprovalEventsSSE)
 	approvals.GET("/:id", s.handleGetApproval)
 	approvals.POST("/:id/approve", s.handleApproveRequest)
 	approvals.POST("/:id/deny", s.handleDenyRequest)
 
 	auditGroup := s.echo.Group("/v1/audit", s.requireApprover)
 	auditGroup.GET("", s.handleQueryAudit)
+	auditGroup.GET("/verify", s.handleVerifyAudit)
 
 	agentAPI := s.echo.Group("/v1", s.requireAgent)
 	agentAPI.GET("/secrets", s.handleListSecrets)
 	agentAPI.POST("/requests", s.handleCreateRequest)
 	agentAPI.GET("/requests/:id", s.handleGetRequest)
+	agentAPI.GET("/requests/:id/events", s.handleRequestEventsSSE)
 	agentAPI.POST("/requests/:id/redeem", s.handleRedeemRequest)
 	agentAPI.POST("/requests/:id/complete", s.handleCompleteRequest)
 }

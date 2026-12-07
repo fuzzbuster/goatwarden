@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -135,6 +136,22 @@ func (u *UI) handleLoginSubmit(c echo.Context) error {
 	}
 
 	nextURL := sanitizeNextURL(c.FormValue("next"))
+	if allowed, retryAfter := u.loginLimiter.Allow(c.RealIP()); !allowed {
+		secs := int(retryAfter.Seconds())
+		if secs < 1 {
+			secs = 1
+		}
+		c.Response().Header().Set("Retry-After", strconv.Itoa(secs))
+		return u.renderPage(c, http.StatusTooManyRequests, "login", loginPageData{
+			basePageData: basePageData{
+				PageTitle: "Approver Sign In",
+				CSRFToken: expectedCSRF,
+			},
+			Next:  nextURL,
+			Error: "Too many sign-in attempts. Please wait and try again.",
+		})
+	}
+
 	token := strings.TrimSpace(c.FormValue("token"))
 	approverID, valid := u.broker.AuthenticateApprover(token)
 	if !valid {

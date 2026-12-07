@@ -80,6 +80,7 @@ type AccessRequest struct {
 	ClientIP     string
 	ExpiresAt    time.Time
 	DecidedAt    *time.Time
+	CompletedAt  *time.Time
 	CreatedAt    time.Time
 	LatestGrant  *Grant
 }
@@ -100,7 +101,21 @@ type AuditEvent struct {
 	DurationMS      *int64
 	ClientIP        *string
 	Metadata        map[string]any
+	Seq             *int64
+	PrevHash        string
+	EventHash       string
 	CreatedAt       time.Time
+}
+
+// AuditChainVerification reports the result of verifying the Audit Event hash chain.
+type AuditChainVerification struct {
+	Valid         bool   `json:"valid"`
+	TotalEvents   int    `json:"total_events"`
+	CheckedEvents int    `json:"checked_events"`
+	HeadHash      string `json:"head_hash,omitempty"`
+	BrokenEventID string `json:"broken_event_id,omitempty"`
+	BrokenSeq     int64  `json:"broken_seq,omitempty"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 // MigrationRecord describes a schema migration applied to the database.

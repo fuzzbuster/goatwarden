@@ -111,17 +111,20 @@ func BuildServer(cfg *config.Config, st store.Store, clk clock.Clock, logger *sl
 	}
 
 	svc, err := broker.New(broker.Options{
-		Store:             st,
-		Provider:          secretProvider,
-		Policy:            policyEngine,
-		Namespaces:        cfg.Provider.ConfiguredNamespaces(),
-		Clock:             clk,
-		Logger:            logger,
-		Notifier:          pendingNotifier,
-		Approvers:         cfg.Approvers,
-		RequestDefaultTTL: cfg.Server.RequestDefaultTTL,
-		RequestMaxTTL:     cfg.Server.RequestMaxTTL,
-		GrantTTL:          cfg.Server.GrantTTL,
+		Store:                     st,
+		Provider:                  secretProvider,
+		Policy:                    policyEngine,
+		Namespaces:                cfg.Provider.ConfiguredNamespaces(),
+		Clock:                     clk,
+		Logger:                    logger,
+		Notifier:                  pendingNotifier,
+		Approvers:                 cfg.Approvers,
+		RequestDefaultTTL:         cfg.Server.RequestDefaultTTL,
+		RequestMaxTTL:             cfg.Server.RequestMaxTTL,
+		GrantTTL:                  cfg.Server.GrantTTL,
+		MaxPendingPerAgent:        cfg.Server.MaxPendingPerAgent,
+		RequestRateLimitPerMinute: cfg.Server.RequestRateLimitPerMinute,
+		RequestRateLimitBurst:     cfg.Server.RequestRateLimitBurst,
 	})
 	if err != nil {
 		return nil, err
@@ -134,10 +137,12 @@ func BuildServer(cfg *config.Config, st store.Store, clk clock.Clock, logger *sl
 
 	cookieSecure := cfg.Web.IsCookieSecure()
 	if err := webui.Register(srv, webui.Options{
-		SessionSecret: cfg.Web.SessionSecret,
-		CookieSecure:  &cookieSecure,
-		SessionTTL:    cfg.Web.SessionTTL,
-		Logger:        logger,
+		SessionSecret:           cfg.Web.SessionSecret,
+		CookieSecure:            &cookieSecure,
+		SessionTTL:              cfg.Web.SessionTTL,
+		LoginRateLimitPerMinute: cfg.Server.LoginRateLimitPerMinute,
+		LoginRateLimitBurst:     cfg.Server.LoginRateLimitBurst,
+		Logger:                  logger,
 	}); err != nil {
 		return nil, err
 	}

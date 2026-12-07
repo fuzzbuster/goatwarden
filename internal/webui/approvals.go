@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -73,6 +74,47 @@ func (u *UI) handleApprovalsList(c echo.Context) error {
 		return u.renderPartial(c, http.StatusOK, "approvals_list_partial", data)
 	}
 	return u.renderPage(c, http.StatusOK, "approvals", data)
+}
+
+func (u *UI) handleApprovalsEventsSSE(c echo.Context) error {
+	ctx := c.Request().Context()
+	ch := u.broker.SubscribeApprovalEvents(ctx)
+
+	w := c.Response()
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprint(w, "event: connected\ndata: {\"status\":\"connected\"}\n\n")
+	w.Flush()
+
+	ticker := time.NewTicker(u.sseKeepalive)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case ev, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "event: approval_update\ndata: %s\n\n", raw); err != nil {
+				return nil
+			}
+			w.Flush()
+		case <-ticker.C:
+			if _, err := fmt.Fprint(w, ": keepalive\n\n"); err != nil {
+				return nil
+			}
+			w.Flush()
+		}
+	}
 }
 
 func (u *UI) handleApprovalDetail(c echo.Context) error {

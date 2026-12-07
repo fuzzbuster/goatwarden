@@ -18,7 +18,7 @@ type schemaMigration struct {
 
 // schemaMigrations lists all ordered, versioned schema migrations.
 // Version 1 adopts both fresh databases and legacy MVP databases previously
-// bootstrapped by ent's Schema.Create; subsequent schema changes must append
+// bootstrapped by ent's Schema.Create; subsequent schema changes append
 // explicit versioned steps here rather than relying on implicit auto-migration.
 var schemaMigrations = []schemaMigration{
 	{
@@ -28,6 +28,139 @@ var schemaMigrations = []schemaMigration{
 			return client.Schema.Create(ctx)
 		},
 	},
+	{
+		Version: 2,
+		Name:    "0002_audit_hash_chain_and_complete_guard",
+		Up:      migrateV2AuditHashChainAndCompleteGuard,
+	},
+}
+
+func migrateV2AuditHashChainAndCompleteGuard(ctx context.Context, db *sql.DB, client *ent.Client) error {
+	columns := []struct {
+		table string
+		col   string
+		ddl   string
+	}{
+		{"access_requests", "completed_at", "ALTER TABLE access_requests ADD COLUMN completed_at datetime NULL"},
+		{"audit_events", "seq", "ALTER TABLE audit_events ADD COLUMN seq integer NULL"},
+		{"audit_events", "prev_hash", "ALTER TABLE audit_events ADD COLUMN prev_hash text NOT NULL DEFAULT ''"},
+		{"audit_events", "event_hash", "ALTER TABLE audit_events ADD COLUMN event_hash text NOT NULL DEFAULT ''"},
+	}
+
+	for _, c := range columns {
+		exists, err := columnExists(ctx, db, c.table, c.col)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := db.ExecContext(ctx, c.ddl); err != nil {
+				return fmt.Errorf("add column %s.%s: %w", c.table, c.col, err)
+			}
+		}
+	}
+
+	if _, err := db.ExecContext(
+		ctx,
+		`CREATE UNIQUE INDEX IF NOT EXISTS audit_events_seq_idx ON audit_events(seq) WHERE seq IS NOT NULL`,
+	); err != nil {
+		return fmt.Errorf("create audit_events_seq_idx: %w", err)
+	}
+
+	// Backfill any pre-existing unchained Audit Events in insertion (rowid) order
+	// so upgraded MVP databases start with a continuous, verifiable hash chain.
+	return backfillAuditHashChain(ctx, db, client)
+}
+
+func columnExists(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return false, fmt.Errorf("pragma table_info(%s): %w", table, err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue any
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, fmt.Errorf("scan table_info(%s): %w", table, err)
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func backfillAuditHashChain(ctx context.Context, db *sql.DB, client *ent.Client) error {
+	rows, err := db.QueryContext(ctx, `SELECT id FROM audit_events ORDER BY rowid ASC`)
+	if err != nil {
+		return fmt.Errorf("list legacy audit events for backfill: %w", err)
+	}
+	var orderedIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan audit event id: %w", err)
+		}
+		orderedIDs = append(orderedIDs, id)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(orderedIDs) == 0 {
+		return nil
+	}
+
+	allEntRows, err := client.AuditEvent.Query().All(ctx)
+	if err != nil {
+		return fmt.Errorf("load audit events for backfill: %w", err)
+	}
+	byID := make(map[string]*ent.AuditEvent, len(allEntRows))
+	for _, r := range allEntRows {
+		byID[r.ID] = r
+	}
+
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelDefault})
+	if err != nil {
+		return fmt.Errorf("begin backfill tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	prevHash := store.GenesisAuditHash
+	for i, id := range orderedIDs {
+		entRow, ok := byID[id]
+		if !ok {
+			continue
+		}
+		seq := int64(i + 1)
+		ev := toStoreAuditEvent(entRow)
+		ev.Seq = &seq
+		ev.PrevHash = prevHash
+		hash, err := store.ComputeAuditEventHash(ev)
+		if err != nil {
+			return fmt.Errorf("compute backfill hash for %s: %w", id, err)
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE audit_events SET seq = ?, prev_hash = ?, event_hash = ? WHERE id = ?`,
+			seq, prevHash, hash, id,
+		); err != nil {
+			return fmt.Errorf("update backfill hash for %s: %w", id, err)
+		}
+		prevHash = hash
+	}
+
+	return tx.Commit()
 }
 
 func runMigrations(ctx context.Context, db *sql.DB, client *ent.Client) error {

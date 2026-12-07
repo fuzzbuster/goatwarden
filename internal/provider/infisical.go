@@ -189,18 +189,21 @@ func (p *InfisicalProvider) ListSecrets(ctx context.Context, namespace string) (
 	if err != nil {
 		return nil, err
 	}
+	defer clear(items)
 
 	seen := make(map[string]struct{}, len(items))
 	keys := make([]string, 0, len(items))
-	for _, item := range items {
-		if item.SecretKey == "" {
+	for i := range items {
+		key := items[i].SecretKey
+		items[i].SecretValue = ""
+		if key == "" {
 			continue
 		}
-		if _, dup := seen[item.SecretKey]; dup {
+		if _, dup := seen[key]; dup {
 			continue
 		}
-		seen[item.SecretKey] = struct{}{}
-		keys = append(keys, item.SecretKey)
+		seen[key] = struct{}{}
+		keys = append(keys, key)
 	}
 	slices.Sort(keys)
 	return keys, nil

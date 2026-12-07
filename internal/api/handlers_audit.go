@@ -29,6 +29,15 @@ func (s *Server) handleQueryAudit(c echo.Context) error {
 	return c.JSON(http.StatusOK, resp)
 }
 
+func (s *Server) handleVerifyAudit(c echo.Context) error {
+	res, err := s.svc.VerifyAuditChain(c.Request().Context())
+	if err != nil {
+		s.logger.Error("verify audit hash chain failed", "error", err)
+		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to verify audit chain")
+	}
+	return c.JSON(http.StatusOK, res)
+}
+
 func parseAuditQueryParams(c echo.Context) (broker.AuditFilter, error) {
 	agentParam := strings.TrimSpace(c.QueryParam("agent"))
 	if agentParam == "" {

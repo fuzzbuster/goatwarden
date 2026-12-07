@@ -23,6 +23,7 @@ type Repository interface {
 	GetOwnedAccessRequest(ctx context.Context, id, agentID string) (*AccessRequest, error)
 	ListAccessRequests(ctx context.Context, status *AccessRequestStatus) ([]*AccessRequest, error)
 	ListDuePendingRequestIDs(ctx context.Context, now time.Time) ([]string, error)
+	CountPendingAccessRequestsByAgent(ctx context.Context, agentID string, now time.Time) (int, error)
 	CASExpireAccessRequest(ctx context.Context, id string, now time.Time) (bool, error)
 	CASDecideAccessRequest(
 		ctx context.Context,
@@ -33,6 +34,7 @@ type Repository interface {
 		now time.Time,
 	) (bool, error)
 	CASConsumeAccessRequest(ctx context.Context, id string) (bool, error)
+	CASMarkAccessRequestCompleted(ctx context.Context, id, agentID string, completedAt time.Time) (bool, error)
 
 	// Grants
 	CreateGrant(ctx context.Context, params CreateGrantParams) (*Grant, error)
@@ -42,6 +44,7 @@ type Repository interface {
 	// Audit Events
 	CreateAuditEvent(ctx context.Context, params CreateAuditEventParams) (*AuditEvent, error)
 	QueryAuditEvents(ctx context.Context, filter AuditQueryFilter) (*AuditQueryResult, error)
+	VerifyAuditChain(ctx context.Context) (*AuditChainVerification, error)
 }
 
 // Store is the top-level persistence boundary for the Goatwarden Broker.

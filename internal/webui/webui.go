@@ -10,19 +10,28 @@ import (
 
 	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
+	"github.com/goatwarden/goatwarden/internal/ratelimit"
 	"github.com/labstack/echo/v4"
 )
 
-const defaultSessionTTL = 12 * time.Hour
+const (
+	defaultSessionTTL             = 12 * time.Hour
+	defaultLoginRateLimitPerMin   = 20
+	defaultLoginRateLimitBurst    = 10
+	defaultWebSSEKeepalive        = 15 * time.Second
+)
 
 // Options configures the embedded HTMX Web UI mounted on a Goatwarden Broker.
 type Options struct {
 	SessionSecret string
 	// CookieSecure controls the Secure attribute on Web session cookies.
 	// When nil, it defaults to true.
-	CookieSecure *bool
-	SessionTTL   time.Duration
-	Logger       *slog.Logger
+	CookieSecure            *bool
+	SessionTTL              time.Duration
+	LoginRateLimitPerMinute int
+	LoginRateLimitBurst     int
+	SSEKeepalive            time.Duration
+	Logger                  *slog.Logger
 }
 
 // UI serves server-rendered HTMX pages and embedded static assets for Approvers.
@@ -31,6 +40,8 @@ type UI struct {
 	codec        *sessionCodec
 	cookieSecure bool
 	sessionTTL   time.Duration
+	loginLimiter *ratelimit.Limiter
+	sseKeepalive time.Duration
 	logger       *slog.Logger
 	pages        map[string]*template.Template
 	partials     map[string]*template.Template
@@ -73,11 +84,28 @@ func Register(srv *api.Server, opts Options) error {
 		return err
 	}
 
+	loginRate := opts.LoginRateLimitPerMinute
+	loginBurst := opts.LoginRateLimitBurst
+	if loginRate == 0 {
+		loginRate = defaultLoginRateLimitPerMin
+		if loginBurst == 0 {
+			loginBurst = defaultLoginRateLimitBurst
+		}
+	} else if loginRate < 0 {
+		loginRate = 0
+	}
+	sseKeepalive := opts.SSEKeepalive
+	if sseKeepalive <= 0 {
+		sseKeepalive = defaultWebSSEKeepalive
+	}
+
 	ui := &UI{
 		broker:       srv.Service(),
 		codec:        codec,
 		cookieSecure: cookieSecure,
 		sessionTTL:   sessionTTL,
+		loginLimiter: ratelimit.New(loginRate, loginBurst, srv.Service().Clock()),
+		sseKeepalive: sseKeepalive,
 		logger:       logger,
 		pages:        pages,
 		partials:     partials,
@@ -134,6 +162,7 @@ func (u *UI) registerRoutes(e *echo.Echo) {
 	authed := e.Group("", u.requireWebSession)
 	authed.POST("/logout", u.handleLogout, u.requireCSRF)
 	authed.GET("/approvals", u.handleApprovalsList)
+	authed.GET("/approvals/events", u.handleApprovalsEventsSSE)
 	authed.GET("/approvals/:id", u.handleApprovalDetail)
 	authed.POST("/approvals/:id/approve", u.handleApprove, u.requireCSRF)
 	authed.POST("/approvals/:id/deny", u.handleDeny, u.requireCSRF)

@@ -1,8 +1,12 @@
 package broker
 
-import "sync"
+import (
+	"context"
+	"sync"
+	"time"
+)
 
-// requestWaiterHub coordinates in-process wakeups for long-polling Agents
+// requestWaiterHub coordinates in-process wakeups for long-polling and SSE Agents
 // waiting on a pending Access Request to leave the pending state.
 type requestWaiterHub struct {
 	mu      sync.Mutex
@@ -53,6 +57,53 @@ func (h *requestWaiterHub) Broadcast(requestID string) {
 	for _, ch := range targets {
 		select {
 		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// ApprovalQueueEvent describes a real-time Access Request lifecycle update
+// pushed over SSE to Approvers and the embedded Web UI.
+type ApprovalQueueEvent struct {
+	Event     string    `json:"event"`
+	RequestID string    `json:"request_id"`
+	Status    string    `json:"status"`
+	Timestamp time.Time `json:"timestamp"`
+}
+
+type approvalEventHub struct {
+	mu   sync.Mutex
+	subs map[chan ApprovalQueueEvent]struct{}
+}
+
+func newApprovalEventHub() *approvalEventHub {
+	return &approvalEventHub{
+		subs: make(map[chan ApprovalQueueEvent]struct{}),
+	}
+}
+
+func (h *approvalEventHub) Subscribe(ctx context.Context) <-chan ApprovalQueueEvent {
+	ch := make(chan ApprovalQueueEvent, 32)
+	h.mu.Lock()
+	h.subs[ch] = struct{}{}
+	h.mu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		h.mu.Lock()
+		delete(h.subs, ch)
+		close(ch)
+		h.mu.Unlock()
+	}()
+	return ch
+}
+
+func (h *approvalEventHub) Broadcast(ev ApprovalQueueEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.subs {
+		select {
+		case ch <- ev:
 		default:
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/goatwarden/goatwarden/internal/ent"
+	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/goatwarden/goatwarden/internal/store/entstore"
 	_ "modernc.org/sqlite"
@@ -30,7 +31,9 @@ func TestOpenSQLiteAppliesVersionedMigrationsIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 1 || applied[0].Version != 1 || applied[0].Name != "0001_initial_ent_schema" {
+	if len(applied) != 2 ||
+		applied[0].Version != 1 || applied[0].Name != "0001_initial_ent_schema" ||
+		applied[1].Version != 2 || applied[1].Name != "0002_audit_hash_chain_and_complete_guard" {
 		t.Fatalf("unexpected applied migrations: %+v", applied)
 	}
 	firstAppliedAt := applied[0].AppliedAt
@@ -38,7 +41,7 @@ func TestOpenSQLiteAppliesVersionedMigrationsIdempotently(t *testing.T) {
 		t.Fatalf("close first store: %v", err)
 	}
 
-	// Reopening must be idempotent and keep the recorded migration untouched.
+	// Reopening must be idempotent and keep the recorded migrations untouched.
 	st2, err := entstore.OpenSQLite(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("OpenSQLite reopen: %v", err)
@@ -49,17 +52,17 @@ func TestOpenSQLiteAppliesVersionedMigrationsIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations reopen: %v", err)
 	}
-	if len(applied2) != 1 || !applied2[0].AppliedAt.Equal(firstAppliedAt) {
+	if len(applied2) != 2 || !applied2[0].AppliedAt.Equal(firstAppliedAt) {
 		t.Fatalf("expected idempotent migration record, got %+v (orig appliedAt=%v)", applied2, firstAppliedAt)
 	}
 }
 
-func TestOpenSQLiteAdoptsLegacyMVPDatabaseWithoutDataLoss(t *testing.T) {
+func TestOpenSQLiteAdoptsLegacyMVPDatabaseAndBackfillsAuditChain(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "legacy-mvp.db")
 
 	// Simulate a legacy MVP SQLite database created directly via ent Schema.Create
-	// with no schema_migrations table and existing Agent rows.
+	// with no schema_migrations table, existing Agent rows, and legacy AuditEvents.
 	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		t.Fatalf("open legacy sqlite: %v", err)
@@ -68,7 +71,7 @@ func TestOpenSQLiteAdoptsLegacyMVPDatabaseWithoutDataLoss(t *testing.T) {
 	if err := legacyClient.Schema.Create(ctx); err != nil {
 		t.Fatalf("legacy Schema.Create: %v", err)
 	}
-	createdAt := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	createdAt := time.Date(2026, 12, 1, 9, 0, 0, 123456789, time.UTC)
 	if _, err := legacyClient.Agent.Create().
 		SetID("ag-legacy-1").
 		SetName("legacy-agent").
@@ -79,11 +82,22 @@ func TestOpenSQLiteAdoptsLegacyMVPDatabaseWithoutDataLoss(t *testing.T) {
 		Save(ctx); err != nil {
 		t.Fatalf("seed legacy agent: %v", err)
 	}
+	if _, err := legacyClient.AuditEvent.Create().
+		SetID("ev-legacy-1").
+		SetEventType("agent.created").
+		SetActorType(auditevent.ActorTypeApprover).
+		SetActorID("alice").
+		SetMetadata(map[string]any{"agent_id": "ag-legacy-1"}).
+		SetCreatedAt(createdAt).
+		Save(ctx); err != nil {
+		t.Fatalf("seed legacy audit event: %v", err)
+	}
 	if err := legacyClient.Close(); err != nil {
 		t.Fatalf("close legacy client: %v", err)
 	}
 
-	// Open with versioned entstore: must adopt seamlessly and preserve existing rows.
+	// Open with versioned entstore: must adopt seamlessly, preserve existing rows,
+	// and backfill a valid audit hash chain across legacy events.
 	st, err := entstore.OpenSQLite(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("OpenSQLite adopt legacy DB: %v", err)
@@ -94,8 +108,8 @@ func TestOpenSQLiteAdoptsLegacyMVPDatabaseWithoutDataLoss(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 1 || applied[0].Version != 1 {
-		t.Fatalf("expected version 1 migration recorded, got %+v", applied)
+	if len(applied) != 2 || applied[0].Version != 1 || applied[1].Version != 2 {
+		t.Fatalf("expected migrations 1 & 2 recorded, got %+v", applied)
 	}
 
 	ag, err := st.GetAgentByID(ctx, "ag-legacy-1")
@@ -105,9 +119,94 @@ func TestOpenSQLiteAdoptsLegacyMVPDatabaseWithoutDataLoss(t *testing.T) {
 	if ag.Name != "legacy-agent" || len(ag.Tags) != 1 || ag.Tags[0] != "prod" {
 		t.Fatalf("legacy agent data mutated: %+v", ag)
 	}
+
+	// Appending a new Audit Event chains seamlessly onto the backfilled legacy event.
+	ev2, err := st.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+		ID:        "ev-new-2",
+		EventType: "agent.revoked",
+		ActorType: store.AuditActorTypeApprover,
+		ActorID:   "alice",
+		CreatedAt: createdAt.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateAuditEvent after migration: %v", err)
+	}
+	if ev2.Seq == nil || *ev2.Seq != 2 || ev2.PrevHash == "" || ev2.PrevHash == store.GenesisAuditHash {
+		t.Fatalf("expected chained seq=2 audit event, got %+v", ev2)
+	}
+
+	ver, err := st.VerifyAuditChain(ctx)
+	if err != nil {
+		t.Fatalf("VerifyAuditChain: %v", err)
+	}
+	if !ver.Valid || ver.TotalEvents != 2 || ver.CheckedEvents != 2 || ver.HeadHash != ev2.EventHash {
+		t.Fatalf("expected valid 2-event chain, got %+v", ver)
+	}
 }
 
-func TestRunInTxRollbackAndConcurrentCASGrantConsumption(t *testing.T) {
+func TestAuditHashChainDetectsTamperingAndDeletion(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "audit-chain.db")
+	st, err := entstore.OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+
+	base := time.Date(2026, 12, 7, 10, 0, 0, 500000000, time.UTC)
+	decision := "approved"
+	for i, id := range []string{"ev-1", "ev-2", "ev-3"} {
+		if _, err := st.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+			ID:         id,
+			EventType:  "request.approved",
+			ActorType:  store.AuditActorTypeApprover,
+			ActorID:    "alice",
+			SecretRefs: []string{"prod/KEY"},
+			Decision:   &decision,
+			Metadata:   map[string]any{"idx": i},
+			CreatedAt:  base.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+	}
+
+	ver, err := st.VerifyAuditChain(ctx)
+	if err != nil || !ver.Valid || ver.CheckedEvents != 3 {
+		t.Fatalf("expected valid 3-event chain, got %+v (err=%v)", ver, err)
+	}
+
+	// Tamper with ev-2 directly in SQLite -> VerifyAuditChain must flag ev-2.
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	defer func() { _ = rawDB.Close() }()
+
+	if _, err := rawDB.ExecContext(ctx, `UPDATE audit_events SET decision = 'tampered' WHERE id = 'ev-2'`); err != nil {
+		t.Fatalf("tamper ev-2: %v", err)
+	}
+	ver, err = st.VerifyAuditChain(ctx)
+	if err != nil {
+		t.Fatalf("VerifyAuditChain after tamper: %v", err)
+	}
+	if ver.Valid || ver.BrokenEventID != "ev-2" || ver.BrokenSeq != 2 {
+		t.Fatalf("expected tamper detected at ev-2 (seq 2), got %+v", ver)
+	}
+
+	// Delete ev-2 -> sequence gap must be detected at ev-3.
+	if _, err := rawDB.ExecContext(ctx, `DELETE FROM audit_events WHERE id = 'ev-2'`); err != nil {
+		t.Fatalf("delete ev-2: %v", err)
+	}
+	ver, err = st.VerifyAuditChain(ctx)
+	if err != nil {
+		t.Fatalf("VerifyAuditChain after delete: %v", err)
+	}
+	if ver.Valid || ver.BrokenEventID != "ev-3" || ver.BrokenSeq != 3 {
+		t.Fatalf("expected deletion/gap detected at ev-3 (seq 3), got %+v", ver)
+	}
+	_ = st.Close()
+}
+
+func TestRunInTxRollbackAndConcurrentCASGrantConsumptionAndCompleteGuard(t *testing.T) {
 	ctx := context.Background()
 	st, err := entstore.OpenSQLite(ctx, filepath.Join(t.TempDir(), "tx.db"))
 	if err != nil {
@@ -212,5 +311,15 @@ func TestRunInTxRollbackAndConcurrentCASGrantConsumption(t *testing.T) {
 
 	if winners.Load() != 1 {
 		t.Fatalf("expected exactly 1 CAS winner, got %d", winners.Load())
+	}
+
+	// CASMarkAccessRequestCompleted must succeed exactly once.
+	ok1, err := st.CASMarkAccessRequestCompleted(ctx, "req-1", "ag-1", now.Add(10*time.Second))
+	if err != nil || !ok1 {
+		t.Fatalf("first CASMarkAccessRequestCompleted = (%v, %v), want (true, nil)", ok1, err)
+	}
+	ok2, err := st.CASMarkAccessRequestCompleted(ctx, "req-1", "ag-1", now.Add(11*time.Second))
+	if err != nil || ok2 {
+		t.Fatalf("second CASMarkAccessRequestCompleted = (%v, %v), want (false, nil)", ok2, err)
 	}
 }

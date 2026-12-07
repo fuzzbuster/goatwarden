@@ -2,6 +2,8 @@ package entstore
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -21,25 +23,22 @@ type repo struct {
 	accessRequests *ent.AccessRequestClient
 	grants         *ent.GrantClient
 	auditEvents    *ent.AuditEventClient
+	sqlExec        sqlExecer
+	root           *Store
+	inTx           bool
 }
 
 var _ store.Repository = (*repo)(nil)
 
-func newRepoFromClient(c *ent.Client) repo {
+func newRepo(c *ent.Client, sqlExec sqlExecer, root *Store, inTx bool) repo {
 	return repo{
 		agents:         c.Agent,
 		accessRequests: c.AccessRequest,
 		grants:         c.Grant,
 		auditEvents:    c.AuditEvent,
-	}
-}
-
-func newRepoFromTx(tx *ent.Tx) *repo {
-	return &repo{
-		agents:         tx.Agent,
-		accessRequests: tx.AccessRequest,
-		grants:         tx.Grant,
-		auditEvents:    tx.AuditEvent,
+		sqlExec:        sqlExec,
+		root:           root,
+		inTx:           inTx,
 	}
 }
 
@@ -167,7 +166,11 @@ func (r *repo) GetAccessRequest(ctx context.Context, id string) (*store.AccessRe
 		}
 		return nil, err
 	}
-	return toStoreAccessRequest(row), nil
+	ar := toStoreAccessRequest(row)
+	if err := r.populateCompletedAt(ctx, ar); err != nil {
+		return nil, err
+	}
+	return ar, nil
 }
 
 func (r *repo) GetOwnedAccessRequest(ctx context.Context, id, agentID string) (*store.AccessRequest, error) {
@@ -187,7 +190,30 @@ func (r *repo) GetOwnedAccessRequest(ctx context.Context, id, agentID string) (*
 		}
 		return nil, err
 	}
-	return toStoreAccessRequest(row), nil
+	ar := toStoreAccessRequest(row)
+	if err := r.populateCompletedAt(ctx, ar); err != nil {
+		return nil, err
+	}
+	return ar, nil
+}
+
+func (r *repo) populateCompletedAt(ctx context.Context, ar *store.AccessRequest) error {
+	var raw sql.NullTime
+	if err := r.sqlExec.QueryRowContext(
+		ctx,
+		`SELECT completed_at FROM access_requests WHERE id = ?`,
+		ar.ID,
+	).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if raw.Valid {
+		ts := raw.Time.UTC()
+		ar.CompletedAt = &ts
+	}
+	return nil
 }
 
 func (r *repo) ListAccessRequests(ctx context.Context, status *store.AccessRequestStatus) ([]*store.AccessRequest, error) {
@@ -219,6 +245,16 @@ func (r *repo) ListDuePendingRequestIDs(ctx context.Context, now time.Time) ([]s
 			accessrequest.ExpiresAtLTE(now),
 		).
 		IDs(ctx)
+}
+
+func (r *repo) CountPendingAccessRequestsByAgent(ctx context.Context, agentID string, now time.Time) (int, error) {
+	return r.accessRequests.Query().
+		Where(
+			accessrequest.AgentIDEQ(agentID),
+			accessrequest.StatusEQ(accessrequest.StatusPending),
+			accessrequest.ExpiresAtGT(now),
+		).
+		Count(ctx)
 }
 
 func (r *repo) CASExpireAccessRequest(ctx context.Context, id string, now time.Time) (bool, error) {
@@ -272,6 +308,24 @@ func (r *repo) CASConsumeAccessRequest(ctx context.Context, id string) (bool, er
 		).
 		SetStatus(accessrequest.StatusConsumed).
 		Save(ctx)
+	if err != nil {
+		return false, err
+	}
+	return affected == 1, nil
+}
+
+func (r *repo) CASMarkAccessRequestCompleted(ctx context.Context, id, agentID string, completedAt time.Time) (bool, error) {
+	res, err := r.sqlExec.ExecContext(
+		ctx,
+		`UPDATE access_requests
+		 SET completed_at = ?
+		 WHERE id = ? AND agent_id = ? AND status IN ('approved', 'consumed') AND completed_at IS NULL`,
+		completedAt.UTC(), id, agentID,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
 	if err != nil {
 		return false, err
 	}
@@ -334,12 +388,24 @@ func (r *repo) CASConsumeOneShotGrant(ctx context.Context, grantID string, now t
 }
 
 func (r *repo) CreateAuditEvent(ctx context.Context, p store.CreateAuditEventParams) (*store.AuditEvent, error) {
+	if !r.inTx && r.root != nil {
+		var created *store.AuditEvent
+		if err := r.root.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
+			var err error
+			created, err = tx.CreateAuditEvent(ctx, p)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		return created, nil
+	}
+
 	b := r.auditEvents.Create().
 		SetID(p.ID).
 		SetEventType(p.EventType).
 		SetActorType(auditevent.ActorType(p.ActorType)).
 		SetActorID(p.ActorID).
-		SetCreatedAt(p.CreatedAt)
+		SetCreatedAt(p.CreatedAt.UTC())
 
 	if p.RequestID != nil {
 		b.SetRequestID(*p.RequestID)
@@ -376,7 +442,44 @@ func (r *repo) CreateAuditEvent(ctx context.Context, p store.CreateAuditEventPar
 	if err != nil {
 		return nil, err
 	}
-	return toStoreAuditEvent(row), nil
+
+	var (
+		lastSeq  sql.NullInt64
+		lastHash sql.NullString
+	)
+	err = r.sqlExec.QueryRowContext(
+		ctx,
+		`SELECT seq, event_hash FROM audit_events WHERE seq IS NOT NULL ORDER BY seq DESC LIMIT 1`,
+	).Scan(&lastSeq, &lastHash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("read audit chain head: %w", err)
+	}
+
+	nextSeq := int64(1)
+	prevHash := store.GenesisAuditHash
+	if lastSeq.Valid {
+		nextSeq = lastSeq.Int64 + 1
+		prevHash = lastHash.String
+	}
+
+	ev := toStoreAuditEvent(row)
+	ev.Seq = &nextSeq
+	ev.PrevHash = prevHash
+	eventHash, err := store.ComputeAuditEventHash(ev)
+	if err != nil {
+		return nil, fmt.Errorf("compute audit event hash: %w", err)
+	}
+	ev.EventHash = eventHash
+
+	if _, err := r.sqlExec.ExecContext(
+		ctx,
+		`UPDATE audit_events SET seq = ?, prev_hash = ?, event_hash = ? WHERE id = ?`,
+		nextSeq, prevHash, eventHash, ev.ID,
+	); err != nil {
+		return nil, fmt.Errorf("stamp audit event hash chain: %w", err)
+	}
+
+	return ev, nil
 }
 
 func (r *repo) QueryAuditEvents(ctx context.Context, filter store.AuditQueryFilter) (*store.AuditQueryResult, error) {
@@ -412,6 +515,9 @@ func (r *repo) QueryAuditEvents(ctx context.Context, filter store.AuditQueryFilt
 		out := make([]*store.AuditEvent, 0, len(rows))
 		for _, row := range rows {
 			out = append(out, toStoreAuditEvent(row))
+		}
+		if err := r.enrichAuditChainFields(ctx, out); err != nil {
+			return nil, err
 		}
 		return &store.AuditQueryResult{
 			Events: out,
@@ -462,9 +568,191 @@ func (r *repo) QueryAuditEvents(ctx context.Context, filter store.AuditQueryFilt
 	for _, row := range pageRows {
 		out = append(out, toStoreAuditEvent(row))
 	}
+	if err := r.enrichAuditChainFields(ctx, out); err != nil {
+		return nil, err
+	}
 	return &store.AuditQueryResult{
 		Events: out,
 		Total:  total,
+	}, nil
+}
+
+type auditChainMeta struct {
+	seq       *int64
+	prevHash  string
+	eventHash string
+}
+
+func (r *repo) enrichAuditChainFields(ctx context.Context, events []*store.AuditEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(events))
+	args := make([]any, len(events))
+	for i, ev := range events {
+		placeholders[i] = "?"
+		args[i] = ev.ID
+	}
+	query := fmt.Sprintf(
+		`SELECT id, seq, prev_hash, event_hash FROM audit_events WHERE id IN (%s)`,
+		strings.Join(placeholders, ","),
+	)
+	rows, err := r.sqlExec.QueryContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("load audit chain metadata: %w", err)
+	}
+	defer rows.Close()
+
+	byID := make(map[string]auditChainMeta, len(events))
+	for rows.Next() {
+		var (
+			id        string
+			seq       sql.NullInt64
+			prevHash  string
+			eventHash string
+		)
+		if err := rows.Scan(&id, &seq, &prevHash, &eventHash); err != nil {
+			return fmt.Errorf("scan audit chain metadata: %w", err)
+		}
+		meta := auditChainMeta{
+			prevHash:  prevHash,
+			eventHash: eventHash,
+		}
+		if seq.Valid {
+			v := seq.Int64
+			meta.seq = &v
+		}
+		byID[id] = meta
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, ev := range events {
+		if m, ok := byID[ev.ID]; ok {
+			ev.Seq = m.seq
+			ev.PrevHash = m.prevHash
+			ev.EventHash = m.eventHash
+		}
+	}
+	return nil
+}
+
+func (r *repo) VerifyAuditChain(ctx context.Context) (*store.AuditChainVerification, error) {
+	type chainRow struct {
+		id        string
+		seq       sql.NullInt64
+		prevHash  string
+		eventHash string
+	}
+	rows, err := r.sqlExec.QueryContext(
+		ctx,
+		`SELECT id, seq, prev_hash, event_hash FROM audit_events ORDER BY COALESCE(seq, 0) ASC, rowid ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query audit chain: %w", err)
+	}
+	var ordered []chainRow
+	for rows.Next() {
+		var cr chainRow
+		if err := rows.Scan(&cr.id, &cr.seq, &cr.prevHash, &cr.eventHash); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan audit chain row: %w", err)
+		}
+		ordered = append(ordered, cr)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(ordered) == 0 {
+		return &store.AuditChainVerification{
+			Valid:         true,
+			TotalEvents:   0,
+			CheckedEvents: 0,
+			HeadHash:      store.GenesisAuditHash,
+		}, nil
+	}
+
+	entRows, err := r.auditEvents.Query().All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load audit events for verification: %w", err)
+	}
+	byID := make(map[string]*ent.AuditEvent, len(entRows))
+	for _, er := range entRows {
+		byID[er.ID] = er
+	}
+
+	expectedPrev := store.GenesisAuditHash
+	for i, cr := range ordered {
+		expectedSeq := int64(i + 1)
+		if !cr.seq.Valid || cr.seq.Int64 != expectedSeq {
+			gotSeq := int64(0)
+			if cr.seq.Valid {
+				gotSeq = cr.seq.Int64
+			}
+			return &store.AuditChainVerification{
+				Valid:         false,
+				TotalEvents:   len(ordered),
+				CheckedEvents: i,
+				HeadHash:      expectedPrev,
+				BrokenEventID: cr.id,
+				BrokenSeq:     gotSeq,
+				Reason:        fmt.Sprintf("sequence gap or mismatch: expected seq %d, got %d", expectedSeq, gotSeq),
+			}, nil
+		}
+		if cr.prevHash != expectedPrev {
+			return &store.AuditChainVerification{
+				Valid:         false,
+				TotalEvents:   len(ordered),
+				CheckedEvents: i,
+				HeadHash:      expectedPrev,
+				BrokenEventID: cr.id,
+				BrokenSeq:     cr.seq.Int64,
+				Reason:        "prev_hash does not match previous event_hash",
+			}, nil
+		}
+		entRow, ok := byID[cr.id]
+		if !ok {
+			return &store.AuditChainVerification{
+				Valid:         false,
+				TotalEvents:   len(ordered),
+				CheckedEvents: i,
+				HeadHash:      expectedPrev,
+				BrokenEventID: cr.id,
+				BrokenSeq:     cr.seq.Int64,
+				Reason:        "audit event missing from table",
+			}, nil
+		}
+		ev := toStoreAuditEvent(entRow)
+		seqVal := cr.seq.Int64
+		ev.Seq = &seqVal
+		ev.PrevHash = cr.prevHash
+		expectedHash, err := store.ComputeAuditEventHash(ev)
+		if err != nil {
+			return nil, fmt.Errorf("compute expected hash for %s: %w", cr.id, err)
+		}
+		if cr.eventHash != expectedHash {
+			return &store.AuditChainVerification{
+				Valid:         false,
+				TotalEvents:   len(ordered),
+				CheckedEvents: i,
+				HeadHash:      expectedPrev,
+				BrokenEventID: cr.id,
+				BrokenSeq:     cr.seq.Int64,
+				Reason:        "event_hash mismatch (record content was modified)",
+			}, nil
+		}
+		expectedPrev = cr.eventHash
+	}
+
+	return &store.AuditChainVerification{
+		Valid:         true,
+		TotalEvents:   len(ordered),
+		CheckedEvents: len(ordered),
+		HeadHash:      expectedPrev,
 	}, nil
 }
 

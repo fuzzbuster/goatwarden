@@ -77,6 +77,9 @@ type AccessRequestView struct {
 // the request (and an immediate one_shot Grant if auto-approved), writes Audit
 // Events, and triggers asynchronous pending notifications when approval is needed.
 func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input CreateRequestInput) (*AccessRequestView, error) {
+	if allowed, retryAfter := s.requestLimiter.Allow(ag.ID); !allowed {
+		return nil, &RateLimitError{RetryAfter: retryAfter}
+	}
 	if err := validateCreateRequestInput(&input); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
@@ -138,6 +141,16 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		createdGrant *store.Grant
 	)
 	err := s.store.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
+		if decision == policy.DecisionRequireApproval && s.maxPendingPerAgent > 0 {
+			pendingCount, err := tx.CountPendingAccessRequestsByAgent(ctx, ag.ID, now)
+			if err != nil {
+				return fmt.Errorf("count pending access requests: %w", err)
+			}
+			if pendingCount >= s.maxPendingPerAgent {
+				return fmt.Errorf("%w: agent %q reached max pending quota (%d)", ErrTooManyPending, ag.Name, s.maxPendingPerAgent)
+			}
+		}
+
 		reqID := uuid.NewString()
 		params := store.CreateAccessRequestParams{
 			ID:         reqID,
@@ -234,21 +247,29 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		return nil, err
 	}
 
-	if createdAR.Status == store.AccessRequestStatusPending && s.notifier != nil {
-		s.dispatchPendingNotification(PendingRequestEvent{
-			RequestID:  createdAR.ID,
-			AgentID:    ag.ID,
-			AgentName:  ag.Name,
-			AgentTags:  append([]string(nil), ag.Tags...),
-			SecretRefs: append([]string(nil), createdAR.SecretRefs...),
-			Mode:       string(createdAR.Mode),
-			Command:    append([]string(nil), createdAR.Command...),
-			Action:     derefString(createdAR.Action),
-			Reason:     derefString(createdAR.Reason),
-			ClientIP:   createdAR.ClientIP,
-			ExpiresAt:  createdAR.ExpiresAt,
-			CreatedAt:  createdAR.CreatedAt,
+	if createdAR.Status == store.AccessRequestStatusPending {
+		s.approvalEvents.Broadcast(ApprovalQueueEvent{
+			Event:     AuditEventRequestCreated,
+			RequestID: createdAR.ID,
+			Status:    string(createdAR.Status),
+			Timestamp: now,
 		})
+		if s.notifier != nil {
+			s.dispatchPendingNotification(PendingRequestEvent{
+				RequestID:  createdAR.ID,
+				AgentID:    ag.ID,
+				AgentName:  ag.Name,
+				AgentTags:  append([]string(nil), ag.Tags...),
+				SecretRefs: append([]string(nil), createdAR.SecretRefs...),
+				Mode:       string(createdAR.Mode),
+				Command:    append([]string(nil), createdAR.Command...),
+				Action:     derefString(createdAR.Action),
+				Reason:     derefString(createdAR.Reason),
+				ClientIP:   createdAR.ClientIP,
+				ExpiresAt:  createdAR.ExpiresAt,
+				CreatedAt:  createdAR.CreatedAt,
+			})
+		}
 	}
 
 	view := toAccessRequestView(createdAR, ag, createdGrant)
@@ -343,7 +364,80 @@ func (s *Service) loadOwnedAccessRequest(ctx context.Context, reqID string, ag *
 	return toAccessRequestView(ar, ag, ar.LatestGrant), ar.Status, ar.ExpiresAt, nil
 }
 
-// CompleteRequest records a best-effort command.completed Audit Event for an
+// WatchRequest streams the initial AccessRequestView snapshot and subsequent
+// terminal status transition for an Agent-owned Access Request until it leaves
+// pending or ctx is canceled. Used by the Agent SSE endpoint.
+func (s *Service) WatchRequest(ctx context.Context, ag *store.Agent, reqID string) (<-chan AccessRequestView, error) {
+	reqID = strings.TrimSpace(reqID)
+	if reqID == "" {
+		return nil, fmt.Errorf("%w: request id is required", ErrInvalidInput)
+	}
+
+	notifyCh := s.waiters.Subscribe(reqID)
+	initial, status, expiresAt, err := s.loadOwnedAccessRequest(ctx, reqID, ag)
+	if err != nil {
+		s.waiters.Unsubscribe(reqID, notifyCh)
+		return nil, err
+	}
+
+	out := make(chan AccessRequestView, 2)
+	out <- initial
+	if status != store.AccessRequestStatusPending {
+		s.waiters.Unsubscribe(reqID, notifyCh)
+		close(out)
+		return out, nil
+	}
+
+	go func() {
+		defer s.waiters.Unsubscribe(reqID, notifyCh)
+		defer close(out)
+
+		untilExpiry := expiresAt.Sub(s.clock.Now().UTC())
+		if untilExpiry < 0 {
+			untilExpiry = 0
+		}
+		expiryTimer := time.NewTimer(untilExpiry)
+		defer expiryTimer.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-notifyCh:
+				view, st, _, loadErr := s.loadOwnedAccessRequest(ctx, reqID, ag)
+				if loadErr != nil {
+					return
+				}
+				if st != store.AccessRequestStatusPending {
+					select {
+					case out <- view:
+					case <-ctx.Done():
+					}
+					return
+				}
+			case <-expiryTimer.C:
+				view, st, _, loadErr := s.loadOwnedAccessRequest(ctx, reqID, ag)
+				if loadErr != nil {
+					return
+				}
+				if st != store.AccessRequestStatusPending {
+					select {
+					case out <- view:
+					case <-ctx.Done():
+					}
+					return
+				}
+				// Fake clocks in tests may not advance at wall-clock rate; keep
+				// waiting on waiter wakeups once the initial wall timer fires.
+				expiryTimer.Reset(time.Hour)
+			}
+		}
+	}()
+
+	return out, nil
+}
+
+// CompleteRequest records a single idempotent command.completed Audit Event for an
 // approved or consumed Access Request owned by the calling Agent.
 func (s *Service) CompleteRequest(ctx context.Context, ag *store.Agent, reqID string, input CompleteRequestInput) (*CompleteRequestResult, error) {
 	reqID = strings.TrimSpace(reqID)
@@ -358,58 +452,78 @@ func (s *Service) CompleteRequest(ctx context.Context, ag *store.Agent, reqID st
 	}
 
 	now := s.clock.Now().UTC()
-	ar, err := s.store.GetOwnedAccessRequest(ctx, reqID, ag.ID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, ErrNotFound
+	var result *CompleteRequestResult
+	err := s.store.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
+		ar, err := tx.GetOwnedAccessRequest(ctx, reqID, ag.ID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("load access request for completion: %w", err)
 		}
-		return nil, fmt.Errorf("load access request for completion: %w", err)
-	}
 
-	if ar.Status == store.AccessRequestStatusPending && !ar.ExpiresAt.After(now) {
-		_, _ = s.expireRequestIfDue(ctx, ar.ID, now)
-		return nil, fmt.Errorf("%w: access request has expired", ErrConflict)
-	}
-	if ar.Status != store.AccessRequestStatusConsumed && ar.Status != store.AccessRequestStatusApproved {
-		return nil, fmt.Errorf("%w: completion can only be reported for approved or consumed requests", ErrConflict)
-	}
+		if ar.Status == store.AccessRequestStatusPending && !ar.ExpiresAt.After(now) {
+			return fmt.Errorf("%w: access request has expired", ErrConflict)
+		}
+		if ar.Status != store.AccessRequestStatusConsumed && ar.Status != store.AccessRequestStatusApproved {
+			return fmt.Errorf("%w: completion can only be reported for approved or consumed requests", ErrConflict)
+		}
 
-	var grantID *string
-	if ar.LatestGrant != nil {
-		gid := ar.LatestGrant.ID
-		grantID = &gid
-	}
+		marked, err := tx.CASMarkAccessRequestCompleted(ctx, ar.ID, ag.ID, now)
+		if err != nil {
+			return fmt.Errorf("mark access request completed: %w", err)
+		}
+		if !marked {
+			return fmt.Errorf("%w: completion has already been recorded for request %s", ErrAlreadyCompleted, ar.ID)
+		}
 
-	clientIP := input.ClientIP
-	cmdOrAction := formatCommandOrAction(string(ar.Mode), ar.Command, derefString(ar.Action))
-	if _, err := s.store.CreateAuditEvent(ctx, store.CreateAuditEventParams{
-		ID:              uuid.NewString(),
-		EventType:       AuditEventCommandCompleted,
-		ActorType:       store.AuditActorTypeAgent,
-		ActorID:         ag.ID,
-		RequestID:       &ar.ID,
-		GrantID:         grantID,
-		SecretRefs:      ar.SecretRefs,
-		CommandOrAction: &cmdOrAction,
-		Reason:          ar.Reason,
-		ExitCode:        input.ExitCode,
-		DurationMS:      input.DurationMS,
-		ClientIP:        &clientIP,
-		Metadata: map[string]any{
-			"agent_id":   ag.ID,
-			"agent_name": ag.Name,
-		},
-		CreatedAt: now,
-	}); err != nil {
-		return nil, fmt.Errorf("record command.completed audit event: %w", err)
-	}
+		var grantID *string
+		if ar.LatestGrant != nil {
+			gid := ar.LatestGrant.ID
+			grantID = &gid
+		}
 
-	return &CompleteRequestResult{
-		Status:     "recorded",
-		RequestID:  ar.ID,
-		ExitCode:   *input.ExitCode,
-		DurationMS: *input.DurationMS,
-	}, nil
+		clientIP := input.ClientIP
+		cmdOrAction := formatCommandOrAction(string(ar.Mode), ar.Command, derefString(ar.Action))
+		if _, err := tx.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+			ID:              uuid.NewString(),
+			EventType:       AuditEventCommandCompleted,
+			ActorType:       store.AuditActorTypeAgent,
+			ActorID:         ag.ID,
+			RequestID:       &ar.ID,
+			GrantID:         grantID,
+			SecretRefs:      ar.SecretRefs,
+			CommandOrAction: &cmdOrAction,
+			Reason:          ar.Reason,
+			ExitCode:        input.ExitCode,
+			DurationMS:      input.DurationMS,
+			ClientIP:        &clientIP,
+			Metadata: map[string]any{
+				"agent_id":   ag.ID,
+				"agent_name": ag.Name,
+			},
+			CreatedAt: now,
+		}); err != nil {
+			return fmt.Errorf("record command.completed audit event: %w", err)
+		}
+
+		result = &CompleteRequestResult{
+			Status:     "recorded",
+			RequestID:  ar.ID,
+			ExitCode:   *input.ExitCode,
+			DurationMS: *input.DurationMS,
+		}
+		return nil
+	})
+	if err != nil {
+		// If completion failed because a pending request was already past expires_at,
+		// trigger lazy expiry outside the rolled-back tx so audit reflects request.expired.
+		if errors.Is(err, ErrConflict) {
+			_, _ = s.expireRequestIfDue(ctx, reqID, now)
+		}
+		return nil, err
+	}
+	return result, nil
 }
 
 const defaultAsyncNotifyTimeout = 30 * time.Second

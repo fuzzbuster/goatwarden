@@ -68,6 +68,13 @@ func (s *Service) RedeemRequest(ctx context.Context, ag *store.Agent, reqID, cli
 		return nil, err
 	}
 
+	s.approvalEvents.Broadcast(ApprovalQueueEvent{
+		Event:     AuditEventGrantRedeemed,
+		RequestID: ar.ID,
+		Status:    string(store.AccessRequestStatusConsumed),
+		Timestamp: s.clock.Now().UTC(),
+	})
+
 	return secrets, nil
 }
 

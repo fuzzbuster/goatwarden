@@ -1,7 +1,7 @@
 {{define "approvals_list_partial"}}
 <div id="approval-queue"
      hx-get="/approvals?status={{.Status}}"
-     hx-trigger="every 3s"
+     hx-trigger="every 3s, gw:approval-update from:body"
      hx-swap="outerHTML">
   {{- if eq (len .Approvals) 0}}
   <div class="card empty-state">

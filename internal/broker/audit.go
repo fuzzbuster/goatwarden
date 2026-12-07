@@ -52,6 +52,9 @@ type AuditEventView struct {
 	DurationMS      *int64         `json:"duration_ms,omitempty"`
 	ClientIP        *string        `json:"client_ip,omitempty"`
 	Metadata        map[string]any `json:"metadata,omitempty"`
+	Seq             *int64         `json:"seq,omitempty"`
+	PrevHash        string         `json:"prev_hash,omitempty"`
+	EventHash       string         `json:"event_hash,omitempty"`
 	CreatedAt       time.Time      `json:"created_at"`
 }
 
@@ -124,6 +127,11 @@ func (s *Service) QueryAuditEvents(ctx context.Context, filter AuditFilter) (*Au
 	}, nil
 }
 
+// VerifyAuditChain checks the cryptographic integrity of every persisted Audit Event.
+func (s *Service) VerifyAuditChain(ctx context.Context) (*store.AuditChainVerification, error) {
+	return s.store.VerifyAuditChain(ctx)
+}
+
 func toAuditEventView(ev *store.AuditEvent) AuditEventView {
 	return AuditEventView{
 		ID:              ev.ID,
@@ -140,6 +148,9 @@ func toAuditEventView(ev *store.AuditEvent) AuditEventView {
 		DurationMS:      ev.DurationMS,
 		ClientIP:        ev.ClientIP,
 		Metadata:        ev.Metadata,
+		Seq:             ev.Seq,
+		PrevHash:        ev.PrevHash,
+		EventHash:       ev.EventHash,
 		CreatedAt:       ev.CreatedAt,
 	}
 }

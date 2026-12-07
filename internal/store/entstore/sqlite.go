@@ -14,6 +14,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // Store implements store.Store backed by ent and Pure Go SQLite.
 // It is the sole persistence adapter importing internal/ent.
 type Store struct {
@@ -67,26 +73,44 @@ func OpenSQLite(ctx context.Context, path string) (*Store, error) {
 		return nil, fmt.Errorf("apply sqlite migrations: %w", err)
 	}
 
-	return &Store{
+	st := &Store{
 		sqlDB:  db,
 		client: client,
-		repo:   newRepoFromClient(client),
-	}, nil
+	}
+	st.repo = newRepo(client, db, st, false)
+	return st, nil
+}
+
+type sqlTxDriver struct {
+	*entsql.Driver
+}
+
+func (d *sqlTxDriver) Tx(context.Context) (dialect.Tx, error) {
+	return dialect.NopTx(d), nil
+}
+
+func (d *sqlTxDriver) Close() error {
+	return nil
 }
 
 // RunInTx executes fn inside an atomic SQLite write transaction (BEGIN IMMEDIATE
-// via _txlock=immediate). Returning an error rolls back the transaction.
+// via _txlock=immediate). Both ent queries and direct SQL statements share the
+// exact same *sql.Tx so all mutations commit or roll back together.
 func (s *Store) RunInTx(ctx context.Context, fn func(ctx context.Context, tx store.Repository) error) error {
-	tx, err := s.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelDefault})
+	sqlTx, err := s.sqlDB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelDefault})
 	if err != nil {
 		return fmt.Errorf("begin sqlite transaction: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() { _ = sqlTx.Rollback() }()
 
-	if err := fn(ctx, newRepoFromTx(tx)); err != nil {
+	txDriver := &sqlTxDriver{Driver: entsql.NewDriver(dialect.SQLite, entsql.Conn{ExecQuerier: sqlTx})}
+	txClient := ent.NewClient(ent.Driver(txDriver))
+	txRepo := newRepo(txClient, sqlTx, s, true)
+
+	if err := fn(ctx, &txRepo); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
+	if err := sqlTx.Commit(); err != nil {
 		return fmt.Errorf("commit sqlite transaction: %w", err)
 	}
 	return nil

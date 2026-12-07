@@ -43,11 +43,16 @@ func (w WebConfig) IsCookieSecure() bool {
 }
 
 type ServerConfig struct {
-	ListenAddr        string        `yaml:"listen_addr"`
-	ExternalURL       string        `yaml:"external_url"`
-	RequestDefaultTTL time.Duration `yaml:"request_default_ttl"`
-	RequestMaxTTL     time.Duration `yaml:"request_max_ttl"`
-	GrantTTL          time.Duration `yaml:"grant_ttl"`
+	ListenAddr                string        `yaml:"listen_addr"`
+	ExternalURL               string        `yaml:"external_url"`
+	RequestDefaultTTL         time.Duration `yaml:"request_default_ttl"`
+	RequestMaxTTL             time.Duration `yaml:"request_max_ttl"`
+	GrantTTL                  time.Duration `yaml:"grant_ttl"`
+	MaxPendingPerAgent        int           `yaml:"max_pending_per_agent"`
+	RequestRateLimitPerMinute int           `yaml:"request_rate_limit_per_minute"`
+	RequestRateLimitBurst     int           `yaml:"request_rate_limit_burst"`
+	LoginRateLimitPerMinute   int           `yaml:"login_rate_limit_per_minute"`
+	LoginRateLimitBurst       int           `yaml:"login_rate_limit_burst"`
 }
 
 type DatabaseConfig struct {
@@ -150,10 +155,90 @@ func Parse(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("config must contain a single YAML document")
 	}
 	cfg.ApplyDefaults()
+	if err := cfg.resolveSecretRefs(); err != nil {
+		return nil, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+func (c *Config) resolveSecretRefs() error {
+	var err error
+	if c.Web.SessionSecret, err = resolveSecretValue(c.Web.SessionSecret, "web.session_secret"); err != nil {
+		return err
+	}
+	for i := range c.Approvers {
+		if c.Approvers[i].Token, err = resolveSecretValue(c.Approvers[i].Token, fmt.Sprintf("approvers[%d].token", i)); err != nil {
+			return err
+		}
+	}
+	if c.Provider.Infisical.ClientID, err = resolveSecretValue(c.Provider.Infisical.ClientID, "provider.infisical.client_id"); err != nil {
+		return err
+	}
+	if c.Provider.Infisical.ClientSecret, err = resolveSecretValue(c.Provider.Infisical.ClientSecret, "provider.infisical.client_secret"); err != nil {
+		return err
+	}
+	for i := range c.Notifiers.Webhooks {
+		if c.Notifiers.Webhooks[i].Secret, err = resolveSecretValue(c.Notifiers.Webhooks[i].Secret, fmt.Sprintf("notifiers.webhooks[%d].secret", i)); err != nil {
+			return err
+		}
+		for k, v := range c.Notifiers.Webhooks[i].Headers {
+			resolved, err := resolveSecretValue(v, fmt.Sprintf("notifiers.webhooks[%d].headers[%q]", i, k))
+			if err != nil {
+				return err
+			}
+			c.Notifiers.Webhooks[i].Headers[k] = resolved
+		}
+	}
+	if c.Notifiers.Telegram != nil {
+		if c.Notifiers.Telegram.BotToken, err = resolveSecretValue(c.Notifiers.Telegram.BotToken, "notifiers.telegram.bot_token"); err != nil {
+			return err
+		}
+	}
+	if c.Notifiers.Feishu != nil {
+		if c.Notifiers.Feishu.WebhookURL, err = resolveSecretValue(c.Notifiers.Feishu.WebhookURL, "notifiers.feishu.webhook_url"); err != nil {
+			return err
+		}
+		if c.Notifiers.Feishu.Secret, err = resolveSecretValue(c.Notifiers.Feishu.Secret, "notifiers.feishu.secret"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveSecretValue(raw, fieldName string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if varName, ok := strings.CutPrefix(raw, "env:"); ok {
+		varName = strings.TrimSpace(varName)
+		if varName == "" {
+			return "", fmt.Errorf("%s: env: reference requires a variable name", fieldName)
+		}
+		val, found := os.LookupEnv(varName)
+		if !found || strings.TrimSpace(val) == "" {
+			return "", fmt.Errorf("%s: environment variable %q is not set or empty", fieldName, varName)
+		}
+		return val, nil
+	}
+	if filePath, ok := strings.CutPrefix(raw, "file:"); ok {
+		filePath = strings.TrimSpace(filePath)
+		if filePath == "" {
+			return "", fmt.Errorf("%s: file: reference requires a file path", fieldName)
+		}
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return "", fmt.Errorf("%s: read secret file %q: %w", fieldName, filePath, err)
+		}
+		val := strings.TrimRight(string(data), "\r\n")
+		if strings.TrimSpace(val) == "" {
+			return "", fmt.Errorf("%s: secret file %q is empty", fieldName, filePath)
+		}
+		return val, nil
+	}
+	return raw, nil
 }
 
 // ApplyDefaults fills omitted Broker configuration values with safe defaults.

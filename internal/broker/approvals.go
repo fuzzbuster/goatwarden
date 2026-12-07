@@ -105,8 +105,20 @@ func (s *Service) expireRequestIfDue(ctx context.Context, reqID string, now time
 	}
 	if expired {
 		s.waiters.Broadcast(reqID)
+		s.approvalEvents.Broadcast(ApprovalQueueEvent{
+			Event:     AuditEventRequestExpired,
+			RequestID: reqID,
+			Status:    string(store.AccessRequestStatusExpired),
+			Timestamp: now,
+		})
 	}
 	return expired, nil
+}
+
+// SubscribeApprovalEvents returns a channel receiving real-time Access Request
+// lifecycle updates until ctx is canceled.
+func (s *Service) SubscribeApprovalEvents(ctx context.Context) <-chan ApprovalQueueEvent {
+	return s.approvalEvents.Subscribe(ctx)
 }
 
 // ListApprovals returns Access Requests filtered by status (defaulting to "pending";
@@ -290,6 +302,12 @@ func (s *Service) decideRequest(ctx context.Context, requestID, approverID, note
 	}
 
 	s.waiters.Broadcast(decidedAR.ID)
+	s.approvalEvents.Broadcast(ApprovalQueueEvent{
+		Event:     auditEventType,
+		RequestID: decidedAR.ID,
+		Status:    string(targetStatus),
+		Timestamp: now,
+	})
 	view := toAccessRequestView(decidedAR, decidedAR.Agent, createdGrant)
 	return &view, nil
 }

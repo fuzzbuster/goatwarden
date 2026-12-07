@@ -15,6 +15,7 @@ import (
 	"github.com/goatwarden/goatwarden/internal/config"
 	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
+	"github.com/goatwarden/goatwarden/internal/ratelimit"
 	"github.com/goatwarden/goatwarden/internal/store"
 )
 
@@ -35,9 +36,33 @@ var (
 	ErrProviderFailed = errors.New("secret provider error")
 	// ErrGrantNotRedeemable indicates a Grant cannot be redeemed (expired, consumed, or in-flight).
 	ErrGrantNotRedeemable = errors.New("grant not redeemable")
+	// ErrAlreadyCompleted indicates completion was already recorded for an Access Request.
+	ErrAlreadyCompleted = errors.New("completion already recorded")
+	// ErrRateLimited indicates a caller exceeded its allowed request rate.
+	ErrRateLimited = errors.New("rate limit exceeded")
+	// ErrTooManyPending indicates an Agent has reached its concurrent pending Access Request quota.
+	ErrTooManyPending = errors.New("too many pending access requests")
 )
 
-const defaultMaxPollWait = 20 * time.Second
+// RateLimitError wraps ErrRateLimited with a recommended retry delay.
+type RateLimitError struct {
+	RetryAfter time.Duration
+}
+
+func (e *RateLimitError) Error() string {
+	return ErrRateLimited.Error()
+}
+
+func (e *RateLimitError) Unwrap() error {
+	return ErrRateLimited
+}
+
+const (
+	defaultMaxPollWait               = 20 * time.Second
+	defaultMaxPendingPerAgent        = 20
+	defaultRequestRateLimitPerMinute = 60
+	defaultRequestRateLimitBurst     = 20
+)
 
 // PendingRequestEvent carries non-secret metadata for a newly pending Access Request
 // delivered to outbound Notifiers.
@@ -63,38 +88,44 @@ type PendingNotifier interface {
 
 // Options configures a Goatwarden Broker domain Service.
 type Options struct {
-	Store             store.Store
-	Provider          provider.SecretProvider
-	Policy            policy.Evaluator
-	Namespaces        []string
-	Clock             clock.Clock
-	Logger            *slog.Logger
-	Notifier          PendingNotifier
-	Approvers         []config.ApproverConfig
-	RequestDefaultTTL time.Duration
-	RequestMaxTTL     time.Duration
-	GrantTTL          time.Duration
-	MaxPollWait       time.Duration
+	Store                     store.Store
+	Provider                  provider.SecretProvider
+	Policy                    policy.Evaluator
+	Namespaces                []string
+	Clock                     clock.Clock
+	Logger                    *slog.Logger
+	Notifier                  PendingNotifier
+	Approvers                 []config.ApproverConfig
+	RequestDefaultTTL         time.Duration
+	RequestMaxTTL             time.Duration
+	GrantTTL                  time.Duration
+	MaxPollWait               time.Duration
+	MaxPendingPerAgent        int
+	RequestRateLimitPerMinute int
+	RequestRateLimitBurst     int
 }
 
 // Service coordinates Agent/Approver authentication, Policy Rule evaluation,
 // Access Request lifecycle, Grant issuance & JIT redemption, and Audit Events.
 // It is transport-agnostic and persistence-implementation-agnostic.
 type Service struct {
-	store             store.Store
-	provider          provider.SecretProvider
-	policy            policy.Evaluator
-	namespaces        []string
-	clock             clock.Clock
-	logger            *slog.Logger
-	notifier          PendingNotifier
-	waiters           *requestWaiterHub
-	redeeming         sync.Map // access request ID -> in-flight redemption
-	approvers         []approverEntry
-	requestDefaultTTL time.Duration
-	requestMaxTTL     time.Duration
-	grantTTL          time.Duration
-	maxPollWait       time.Duration
+	store              store.Store
+	provider           provider.SecretProvider
+	policy             policy.Evaluator
+	namespaces         []string
+	clock              clock.Clock
+	logger             *slog.Logger
+	notifier           PendingNotifier
+	waiters            *requestWaiterHub
+	approvalEvents     *approvalEventHub
+	requestLimiter     *ratelimit.Limiter
+	redeeming          sync.Map // access request ID -> in-flight redemption
+	approvers          []approverEntry
+	requestDefaultTTL  time.Duration
+	requestMaxTTL      time.Duration
+	grantTTL           time.Duration
+	maxPollWait        time.Duration
+	maxPendingPerAgent int
 }
 
 // New constructs a new Goatwarden Broker domain Service.
@@ -126,6 +157,22 @@ func New(opts Options) (*Service, error) {
 	if opts.MaxPollWait <= 0 {
 		opts.MaxPollWait = defaultMaxPollWait
 	}
+	maxPending := opts.MaxPendingPerAgent
+	if maxPending == 0 {
+		maxPending = defaultMaxPendingPerAgent
+	} else if maxPending < 0 {
+		maxPending = 0
+	}
+	reqRate := opts.RequestRateLimitPerMinute
+	reqBurst := opts.RequestRateLimitBurst
+	if reqRate == 0 {
+		reqRate = defaultRequestRateLimitPerMinute
+		if reqBurst == 0 {
+			reqBurst = defaultRequestRateLimitBurst
+		}
+	} else if reqRate < 0 {
+		reqRate = 0
+	}
 
 	namespaces := normalizeNamespaces(opts.Namespaces)
 
@@ -141,19 +188,22 @@ func New(opts Options) (*Service, error) {
 	}
 
 	return &Service{
-		store:             opts.Store,
-		provider:          opts.Provider,
-		policy:            opts.Policy,
-		namespaces:        namespaces,
-		clock:             opts.Clock,
-		logger:            opts.Logger,
-		notifier:          opts.Notifier,
-		waiters:           newRequestWaiterHub(),
-		approvers:         approvers,
-		requestDefaultTTL: opts.RequestDefaultTTL,
-		requestMaxTTL:     opts.RequestMaxTTL,
-		grantTTL:          opts.GrantTTL,
-		maxPollWait:       opts.MaxPollWait,
+		store:              opts.Store,
+		provider:           opts.Provider,
+		policy:             opts.Policy,
+		namespaces:         namespaces,
+		clock:              opts.Clock,
+		logger:             opts.Logger,
+		notifier:           opts.Notifier,
+		waiters:            newRequestWaiterHub(),
+		approvalEvents:     newApprovalEventHub(),
+		requestLimiter:     ratelimit.New(reqRate, reqBurst, opts.Clock),
+		approvers:          approvers,
+		requestDefaultTTL:  opts.RequestDefaultTTL,
+		requestMaxTTL:      opts.RequestMaxTTL,
+		grantTTL:           opts.GrantTTL,
+		maxPollWait:        opts.MaxPollWait,
+		maxPendingPerAgent: maxPending,
 	}, nil
 }
 
