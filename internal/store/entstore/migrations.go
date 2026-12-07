@@ -33,6 +33,54 @@ var schemaMigrations = []schemaMigration{
 		Name:    "0002_audit_hash_chain_and_complete_guard",
 		Up:      migrateV2AuditHashChainAndCompleteGuard,
 	},
+	{
+		Version: 3,
+		Name:    "0003_lease_grants_and_im_messages",
+		Up:      migrateV3LeaseGrantsAndIMMessages,
+	},
+}
+
+func migrateV3LeaseGrantsAndIMMessages(ctx context.Context, db *sql.DB, _ *ent.Client) error {
+	columns := []struct {
+		table string
+		col   string
+		ddl   string
+	}{
+		{"grants", "revoked_at", "ALTER TABLE grants ADD COLUMN revoked_at datetime NULL"},
+		{"access_requests", "matched_grant_id", "ALTER TABLE access_requests ADD COLUMN matched_grant_id text NULL"},
+	}
+
+	for _, c := range columns {
+		exists, err := columnExists(ctx, db, c.table, c.col)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := db.ExecContext(ctx, c.ddl); err != nil {
+				return fmt.Errorf("add column %s.%s: %w", c.table, c.col, err)
+			}
+		}
+	}
+
+	const createNotifTableSQL = `
+CREATE TABLE IF NOT EXISTS notification_messages (
+	id         TEXT PRIMARY KEY,
+	request_id TEXT NOT NULL,
+	channel    TEXT NOT NULL,
+	target_id  TEXT NOT NULL,
+	message_id TEXT NOT NULL,
+	created_at DATETIME NOT NULL
+);`
+	if _, err := db.ExecContext(ctx, createNotifTableSQL); err != nil {
+		return fmt.Errorf("create notification_messages table: %w", err)
+	}
+	if _, err := db.ExecContext(
+		ctx,
+		`CREATE INDEX IF NOT EXISTS notification_messages_request_id_idx ON notification_messages(request_id)`,
+	); err != nil {
+		return fmt.Errorf("create notification_messages_request_id_idx: %w", err)
+	}
+	return nil
 }
 
 func migrateV2AuditHashChainAndCompleteGuard(ctx context.Context, db *sql.DB, client *ent.Client) error {

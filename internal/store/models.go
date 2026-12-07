@@ -54,6 +54,7 @@ type Grant struct {
 	ID                  string
 	RequestID           string
 	AgentID             string
+	AgentName           string
 	Mode                GrantMode
 	ScopeSecretRefs     []string
 	ScopeCommandPattern *string
@@ -61,28 +62,30 @@ type Grant struct {
 	RemainingUses       int
 	ExpiresAt           time.Time
 	ConsumedAt          *time.Time
+	RevokedAt           *time.Time
 	CreatedAt           time.Time
 }
 
 // AccessRequest is the pure domain persistence model for an Agent's Access Request.
 type AccessRequest struct {
-	ID           string
-	AgentID      string
-	Agent        *Agent
-	SecretRefs   []string
-	Mode         AccessRequestMode
-	Command      []string
-	Action       *string
-	Reason       *string
-	Status       AccessRequestStatus
-	ApproverID   *string
-	DecisionNote *string
-	ClientIP     string
-	ExpiresAt    time.Time
-	DecidedAt    *time.Time
-	CompletedAt  *time.Time
-	CreatedAt    time.Time
-	LatestGrant  *Grant
+	ID             string
+	AgentID        string
+	Agent          *Agent
+	SecretRefs     []string
+	Mode           AccessRequestMode
+	Command        []string
+	Action         *string
+	Reason         *string
+	Status         AccessRequestStatus
+	ApproverID     *string
+	DecisionNote   *string
+	ClientIP       string
+	ExpiresAt      time.Time
+	DecidedAt      *time.Time
+	CompletedAt    *time.Time
+	MatchedGrantID *string
+	CreatedAt      time.Time
+	LatestGrant    *Grant
 }
 
 // AuditEvent is the pure domain persistence model for an immutable Audit Event.
@@ -137,19 +140,38 @@ type CreateAgentParams struct {
 
 // CreateAccessRequestParams holds fields required to insert a new Access Request.
 type CreateAccessRequestParams struct {
-	ID         string
-	AgentID    string
-	SecretRefs []string
-	Mode       AccessRequestMode
-	Command    []string
-	Action     *string
-	Reason     *string
-	Status     AccessRequestStatus
-	ApproverID *string
-	ClientIP   string
-	ExpiresAt  time.Time
-	DecidedAt  *time.Time
-	CreatedAt  time.Time
+	ID             string
+	AgentID        string
+	SecretRefs     []string
+	Mode           AccessRequestMode
+	Command        []string
+	Action         *string
+	Reason         *string
+	Status         AccessRequestStatus
+	ApproverID     *string
+	ClientIP       string
+	ExpiresAt      time.Time
+	DecidedAt      *time.Time
+	MatchedGrantID *string
+	CreatedAt      time.Time
+}
+
+// LeaseFilter controls querying Lease Grants.
+type LeaseFilter struct {
+	Agent      string
+	ActiveOnly bool
+	Now        time.Time
+}
+
+// NotificationMessage records an IM message/card sent for a pending Access Request
+// so that terminal state transitions can update all delivered cards across channels.
+type NotificationMessage struct {
+	ID        string
+	RequestID string
+	Channel   string
+	TargetID  string
+	MessageID string
+	CreatedAt time.Time
 }
 
 // CreateGrantParams holds fields required to insert a new Grant.

@@ -36,10 +36,19 @@ type Repository interface {
 	CASConsumeAccessRequest(ctx context.Context, id string) (bool, error)
 	CASMarkAccessRequestCompleted(ctx context.Context, id, agentID string, completedAt time.Time) (bool, error)
 
-	// Grants
+	// Grants & Leases
 	CreateGrant(ctx context.Context, params CreateGrantParams) (*Grant, error)
+	GetGrantByID(ctx context.Context, grantID string) (*Grant, error)
 	GetLatestGrantForRequest(ctx context.Context, requestID, agentID string) (*Grant, error)
+	ListActiveLeaseGrantsByAgent(ctx context.Context, agentID string, now time.Time) ([]*Grant, error)
+	ListLeaseGrants(ctx context.Context, filter LeaseFilter) ([]*Grant, error)
 	CASConsumeOneShotGrant(ctx context.Context, grantID string, now time.Time) (bool, error)
+	CASConsumeGrantUse(ctx context.Context, grantID string, now time.Time) (bool, error)
+	CASRevokeGrant(ctx context.Context, grantID string, revokedAt time.Time) (*Grant, bool, error)
+
+	// Notification Messages (cross-channel IM card sync)
+	RecordNotificationMessage(ctx context.Context, msg NotificationMessage) error
+	ListNotificationMessagesByRequest(ctx context.Context, requestID string) ([]*NotificationMessage, error)
 
 	// Audit Events
 	CreateAuditEvent(ctx context.Context, params CreateAuditEventParams) (*AuditEvent, error)

@@ -56,7 +56,7 @@ func (s *Service) ExpirePending(ctx context.Context) (int, error) {
 }
 
 func (s *Service) expireRequestIfDue(ctx context.Context, reqID string, now time.Time) (bool, error) {
-	expired := false
+	var expiredView *AccessRequestView
 	err := s.store.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
 		ok, err := tx.CASExpireAccessRequest(ctx, reqID, now)
 		if err != nil {
@@ -97,13 +97,14 @@ func (s *Service) expireRequestIfDue(ctx context.Context, reqID string, now time
 		}); err != nil {
 			return fmt.Errorf("record request.expired audit event: %w", err)
 		}
-		expired = true
+		v := toAccessRequestView(ar, ar.Agent, ar.LatestGrant)
+		expiredView = &v
 		return nil
 	})
 	if err != nil {
 		return false, err
 	}
-	if expired {
+	if expiredView != nil {
 		s.waiters.Broadcast(reqID)
 		s.approvalEvents.Broadcast(ApprovalQueueEvent{
 			Event:     AuditEventRequestExpired,
@@ -111,8 +112,10 @@ func (s *Service) expireRequestIfDue(ctx context.Context, reqID string, now time
 			Status:    string(store.AccessRequestStatusExpired),
 			Timestamp: now,
 		})
+		s.dispatchTerminalHooks(*expiredView)
+		return true, nil
 	}
-	return expired, nil
+	return false, nil
 }
 
 // SubscribeApprovalEvents returns a channel receiving real-time Access Request
@@ -175,6 +178,13 @@ func (s *Service) GetApproval(ctx context.Context, requestID string) (*AccessReq
 	}
 
 	view := toAccessRequestView(ar, ar.Agent, ar.LatestGrant)
+	if ar.Status == store.AccessRequestStatusPending {
+		allowLease, maxLeaseTTL := s.evaluateRequestLeasePolicy(ar)
+		view.AllowLease = allowLease
+		if allowLease && maxLeaseTTL > 0 {
+			view.MaxLeaseTTLSeconds = int(maxLeaseTTL.Seconds())
+		}
+	}
 	return &view, nil
 }
 
@@ -182,19 +192,54 @@ func (s *Service) GetApproval(ctx context.Context, requestID string) (*AccessReq
 // issues a single-use one_shot Grant, records a request.approved Audit Event, and wakes
 // any long-polling Agents waiting on the request.
 func (s *Service) ApproveRequest(ctx context.Context, requestID, approverID, note, clientIP string) (*AccessRequestView, error) {
-	return s.decideRequest(ctx, requestID, approverID, note, clientIP, true)
+	return s.ApproveRequestWithOptions(ctx, requestID, approverID, note, clientIP, ApproveOptions{})
+}
+
+// ApproveRequestWithOptions atomically approves a pending Access Request and issues
+// either a one_shot Grant (default) or a scoped, time-bounded Lease Grant.
+func (s *Service) ApproveRequestWithOptions(ctx context.Context, requestID, approverID, note, clientIP string, opts ApproveOptions) (*AccessRequestView, error) {
+	return s.decideRequest(ctx, requestID, approverID, note, clientIP, true, opts)
 }
 
 // DenyRequest atomically transitions a pending, non-expired Access Request to denied,
 // records a request.denied Audit Event, and wakes any long-polling Agents waiting on it.
 func (s *Service) DenyRequest(ctx context.Context, requestID, approverID, note, clientIP string) (*AccessRequestView, error) {
-	return s.decideRequest(ctx, requestID, approverID, note, clientIP, false)
+	return s.DenyRequestWithOptions(ctx, requestID, approverID, note, clientIP, DenyOptions{})
 }
 
-func (s *Service) decideRequest(ctx context.Context, requestID, approverID, note, clientIP string, approve bool) (*AccessRequestView, error) {
+// DenyRequestWithOptions denies a pending Access Request while recording optional channel attribution.
+func (s *Service) DenyRequestWithOptions(ctx context.Context, requestID, approverID, note, clientIP string, opts DenyOptions) (*AccessRequestView, error) {
+	return s.decideRequest(ctx, requestID, approverID, note, clientIP, false, ApproveOptions{
+		Channel:  opts.Channel,
+		IMUserID: opts.IMUserID,
+	})
+}
+
+func (s *Service) decideRequest(ctx context.Context, requestID, approverID, note, clientIP string, approve bool, opts ApproveOptions) (*AccessRequestView, error) {
 	requestID = strings.TrimSpace(requestID)
 	if requestID == "" {
 		return nil, fmt.Errorf("%w: request id is required", ErrInvalidInput)
+	}
+
+	grantMode := strings.ToLower(strings.TrimSpace(opts.GrantMode))
+	if grantMode == "" {
+		grantMode = string(store.GrantModeOneShot)
+	}
+	if approve {
+		if grantMode != string(store.GrantModeOneShot) && grantMode != string(store.GrantModeLease) {
+			return nil, fmt.Errorf("%w: grant_mode must be 'one_shot' or 'lease'", ErrInvalidInput)
+		}
+		if grantMode == string(store.GrantModeLease) {
+			if opts.LeaseTTL < 0 {
+				return nil, fmt.Errorf("%w: lease_ttl must not be negative", ErrInvalidInput)
+			}
+			if opts.MaxUses < 0 {
+				return nil, fmt.Errorf("%w: max_uses must not be negative", ErrInvalidInput)
+			}
+			if err := validateLeaseCommandScope(opts.ScopeCommandPattern); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+			}
+		}
 	}
 
 	targetStatus := store.AccessRequestStatusDenied
@@ -245,7 +290,7 @@ func (s *Service) decideRequest(ctx context.Context, requestID, approverID, note
 
 		var grantID *string
 		if approve {
-			g, err := tx.CreateGrant(ctx, store.CreateGrantParams{
+			grantParams := store.CreateGrantParams{
 				ID:              uuid.NewString(),
 				RequestID:       ar.ID,
 				AgentID:         ar.AgentID,
@@ -255,9 +300,38 @@ func (s *Service) decideRequest(ctx context.Context, requestID, approverID, note
 				RemainingUses:   1,
 				ExpiresAt:       now.Add(s.grantTTL),
 				CreatedAt:       now,
-			})
+			}
+
+			if grantMode == string(store.GrantModeLease) {
+				allowLease, capTTL := s.evaluateRequestLeasePolicy(ar)
+				if !allowLease {
+					return fmt.Errorf("%w: policy forbids lease grants for this access request", ErrInvalidInput)
+				}
+				ttl := opts.LeaseTTL
+				if ttl <= 0 {
+					ttl = s.leaseDefaultTTL
+				}
+				if capTTL > 0 && ttl > capTTL {
+					ttl = capTTL
+				}
+				maxUses := opts.MaxUses
+				if maxUses <= 0 {
+					maxUses = s.leaseDefaultMaxUses
+				}
+				scopePattern := strings.TrimSpace(opts.ScopeCommandPattern)
+				if scopePattern == "" {
+					scopePattern = deriveDefaultLeaseCommandScope(string(ar.Mode), ar.Command, derefString(ar.Action))
+				}
+				grantParams.Mode = store.GrantModeLease
+				grantParams.ScopeCommandPattern = &scopePattern
+				grantParams.MaxUses = maxUses
+				grantParams.RemainingUses = maxUses
+				grantParams.ExpiresAt = now.Add(ttl)
+			}
+
+			g, err := tx.CreateGrant(ctx, grantParams)
 			if err != nil {
-				return fmt.Errorf("create one_shot grant: %w", err)
+				return fmt.Errorf("create %s grant: %w", grantParams.Mode, err)
 			}
 			createdGrant = g
 			grantID = &g.ID
@@ -273,6 +347,15 @@ func (s *Service) decideRequest(ctx context.Context, requestID, approverID, note
 		}
 		if trimmedNote != "" {
 			meta["decision_note"] = trimmedNote
+		}
+		if approve {
+			meta["grant_mode"] = grantMode
+		}
+		if ch := strings.TrimSpace(opts.Channel); ch != "" {
+			meta["channel"] = ch
+		}
+		if uid := strings.TrimSpace(opts.IMUserID); uid != "" {
+			meta["im_user_id"] = uid
 		}
 
 		if _, err := tx.CreateAuditEvent(ctx, store.CreateAuditEventParams{
@@ -309,6 +392,7 @@ func (s *Service) decideRequest(ctx context.Context, requestID, approverID, note
 		Timestamp: now,
 	})
 	view := toAccessRequestView(decidedAR, decidedAR.Agent, createdGrant)
+	s.dispatchTerminalHooks(view)
 	return &view, nil
 }
 

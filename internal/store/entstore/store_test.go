@@ -31,9 +31,10 @@ func TestOpenSQLiteAppliesVersionedMigrationsIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 2 ||
+	if len(applied) != 3 ||
 		applied[0].Version != 1 || applied[0].Name != "0001_initial_ent_schema" ||
-		applied[1].Version != 2 || applied[1].Name != "0002_audit_hash_chain_and_complete_guard" {
+		applied[1].Version != 2 || applied[1].Name != "0002_audit_hash_chain_and_complete_guard" ||
+		applied[2].Version != 3 || applied[2].Name != "0003_lease_grants_and_im_messages" {
 		t.Fatalf("unexpected applied migrations: %+v", applied)
 	}
 	firstAppliedAt := applied[0].AppliedAt
@@ -52,7 +53,7 @@ func TestOpenSQLiteAppliesVersionedMigrationsIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations reopen: %v", err)
 	}
-	if len(applied2) != 2 || !applied2[0].AppliedAt.Equal(firstAppliedAt) {
+	if len(applied2) != 3 || !applied2[0].AppliedAt.Equal(firstAppliedAt) {
 		t.Fatalf("expected idempotent migration record, got %+v (orig appliedAt=%v)", applied2, firstAppliedAt)
 	}
 }
@@ -108,8 +109,8 @@ func TestOpenSQLiteAdoptsLegacyMVPDatabaseAndBackfillsAuditChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 2 || applied[0].Version != 1 || applied[1].Version != 2 {
-		t.Fatalf("expected migrations 1 & 2 recorded, got %+v", applied)
+	if len(applied) != 3 || applied[0].Version != 1 || applied[1].Version != 2 || applied[2].Version != 3 {
+		t.Fatalf("expected migrations 1, 2 & 3 recorded, got %+v", applied)
 	}
 
 	ag, err := st.GetAgentByID(ctx, "ag-legacy-1")

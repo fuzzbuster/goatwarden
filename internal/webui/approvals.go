@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -164,9 +165,34 @@ func (u *UI) handleDecision(c echo.Context, approve bool) error {
 		err  error
 	)
 	if approve {
-		view, err = u.broker.ApproveRequest(ctx, reqID, sess.ApproverID, note, clientIP)
+		grantMode := strings.TrimSpace(c.FormValue("grant_mode"))
+		var leaseTTL time.Duration
+		if rawTTL := strings.TrimSpace(c.FormValue("lease_ttl")); rawTTL != "" {
+			d, parseErr := time.ParseDuration(rawTTL)
+			if parseErr != nil {
+				return c.String(http.StatusBadRequest, "invalid lease_ttl duration")
+			}
+			leaseTTL = d
+		}
+		var maxUses int
+		if rawUses := strings.TrimSpace(c.FormValue("max_uses")); rawUses != "" {
+			v, parseErr := strconv.Atoi(rawUses)
+			if parseErr != nil {
+				return c.String(http.StatusBadRequest, "invalid max_uses")
+			}
+			maxUses = v
+		}
+		view, err = u.broker.ApproveRequestWithOptions(ctx, reqID, sess.ApproverID, note, clientIP, broker.ApproveOptions{
+			GrantMode:           grantMode,
+			LeaseTTL:            leaseTTL,
+			MaxUses:             maxUses,
+			ScopeCommandPattern: strings.TrimSpace(c.FormValue("scope_command_pattern")),
+			Channel:             "web",
+		})
 	} else {
-		view, err = u.broker.DenyRequest(ctx, reqID, sess.ApproverID, note, clientIP)
+		view, err = u.broker.DenyRequestWithOptions(ctx, reqID, sess.ApproverID, note, clientIP, broker.DenyOptions{
+			Channel: "web",
+		})
 	}
 
 	if err != nil {
@@ -209,7 +235,11 @@ func (u *UI) handleDecision(c echo.Context, approve bool) error {
 	now := u.broker.Clock().Now().UTC()
 	msg := "Access Request denied."
 	if approve {
-		msg = "Access Request approved and one_shot Grant issued."
+		if view != nil && view.Grant != nil && view.Grant.Mode == "lease" {
+			msg = "Access Request approved and Lease Grant issued."
+		} else {
+			msg = "Access Request approved and one_shot Grant issued."
+		}
 	}
 	return u.renderPartial(c, http.StatusOK, "approval_decision_partial", approvalDetailPageData{
 		basePageData: basePageData{

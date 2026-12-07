@@ -49,28 +49,31 @@ type GrantSummary struct {
 	RemainingUses       int        `json:"remaining_uses"`
 	ExpiresAt           time.Time  `json:"expires_at"`
 	ConsumedAt          *time.Time `json:"consumed_at"`
+	RevokedAt           *time.Time `json:"revoked_at,omitempty"`
 	CreatedAt           time.Time  `json:"created_at"`
 }
 
 // AccessRequestView is the public JSON and domain view of an Access Request.
 type AccessRequestView struct {
-	ID           string        `json:"id"`
-	AgentID      string        `json:"agent_id"`
-	AgentName    string        `json:"agent_name,omitempty"`
-	AgentTags    []string      `json:"agent_tags,omitempty"`
-	SecretRefs   []string      `json:"secret_refs"`
-	Mode         string        `json:"mode"`
-	Command      []string      `json:"command,omitempty"`
-	Action       *string       `json:"action,omitempty"`
-	Reason       *string       `json:"reason,omitempty"`
-	Status       string        `json:"status"`
-	ApproverID   *string       `json:"approver_id,omitempty"`
-	DecisionNote *string       `json:"decision_note,omitempty"`
-	ClientIP     string        `json:"client_ip"`
-	ExpiresAt    time.Time     `json:"expires_at"`
-	DecidedAt    *time.Time    `json:"decided_at,omitempty"`
-	CreatedAt    time.Time     `json:"created_at"`
-	Grant        *GrantSummary `json:"grant,omitempty"`
+	ID                 string        `json:"id"`
+	AgentID            string        `json:"agent_id"`
+	AgentName          string        `json:"agent_name,omitempty"`
+	AgentTags          []string      `json:"agent_tags,omitempty"`
+	SecretRefs         []string      `json:"secret_refs"`
+	Mode               string        `json:"mode"`
+	Command            []string      `json:"command,omitempty"`
+	Action             *string       `json:"action,omitempty"`
+	Reason             *string       `json:"reason,omitempty"`
+	Status             string        `json:"status"`
+	ApproverID         *string       `json:"approver_id,omitempty"`
+	DecisionNote       *string       `json:"decision_note,omitempty"`
+	ClientIP           string        `json:"client_ip"`
+	AllowLease         bool          `json:"allow_lease,omitempty"`
+	MaxLeaseTTLSeconds int           `json:"max_lease_ttl_seconds,omitempty"`
+	ExpiresAt          time.Time     `json:"expires_at"`
+	DecidedAt          *time.Time    `json:"decided_at,omitempty"`
+	CreatedAt          time.Time     `json:"created_at"`
+	Grant              *GrantSummary `json:"grant,omitempty"`
 }
 
 // CreateRequest evaluates Policy Rules for an Agent's Access Request, persists
@@ -94,7 +97,7 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 	}
 	expiresAt := now.Add(ttl)
 
-	decision := s.policy.Evaluate(policy.EvalInput{
+	evalRes := s.evaluatePolicyDetail(policy.EvalInput{
 		Agent: policy.AgentContext{
 			ID:   ag.ID,
 			Name: ag.Name,
@@ -105,6 +108,11 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		Command:    input.Command,
 		Action:     input.Action,
 	})
+	decision := evalRes.Decision
+	effectiveMaxLeaseTTL := s.leaseMaxTTL
+	if evalRes.MaxLeaseTTL > 0 && (effectiveMaxLeaseTTL == 0 || evalRes.MaxLeaseTTL < effectiveMaxLeaseTTL) {
+		effectiveMaxLeaseTTL = evalRes.MaxLeaseTTL
+	}
 
 	cmdOrAction := formatCommandOrAction(input.Mode, input.Command, input.Action)
 	var reasonPtr *string
@@ -139,9 +147,23 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 	var (
 		createdAR    *store.AccessRequest
 		createdGrant *store.Grant
+		matchedLease *store.Grant
 	)
 	err := s.store.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
-		if decision == policy.DecisionRequireApproval && s.maxPendingPerAgent > 0 {
+		if decision == policy.DecisionRequireApproval && evalRes.AllowLease {
+			activeLeases, err := tx.ListActiveLeaseGrantsByAgent(ctx, ag.ID, now)
+			if err != nil {
+				return fmt.Errorf("list active leases: %w", err)
+			}
+			for _, candidate := range activeLeases {
+				if leaseCoversRequest(candidate, input.SecretRefs, input.Mode, input.Command, input.Action) {
+					matchedLease = candidate
+					break
+				}
+			}
+		}
+
+		if decision == policy.DecisionRequireApproval && matchedLease == nil && s.maxPendingPerAgent > 0 {
 			pendingCount, err := tx.CountPendingAccessRequestsByAgent(ctx, ag.ID, now)
 			if err != nil {
 				return fmt.Errorf("count pending access requests: %w", err)
@@ -167,13 +189,22 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 			act := input.Action
 			params.Action = &act
 		}
-		if decision == policy.DecisionAutoApprove {
+		switch {
+		case decision == policy.DecisionAutoApprove:
 			sysApprover := "system:policy"
 			decidedAt := now
 			params.Status = store.AccessRequestStatusApproved
 			params.ApproverID = &sysApprover
 			params.DecidedAt = &decidedAt
-		} else {
+		case matchedLease != nil:
+			leaseApprover := "lease:" + matchedLease.ID
+			decidedAt := now
+			leaseID := matchedLease.ID
+			params.Status = store.AccessRequestStatusApproved
+			params.ApproverID = &leaseApprover
+			params.DecidedAt = &decidedAt
+			params.MatchedGrantID = &leaseID
+		default:
 			params.Status = store.AccessRequestStatusPending
 		}
 
@@ -202,7 +233,31 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 			return fmt.Errorf("record request.created audit event: %w", err)
 		}
 
-		if decision == policy.DecisionAutoApprove {
+		if matchedLease != nil {
+			createdGrant = matchedLease
+			decisionStr := "lease_approved"
+			if _, err := tx.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+				ID:              uuid.NewString(),
+				EventType:       AuditEventRequestLeaseApproved,
+				ActorType:       store.AuditActorTypeSystem,
+				ActorID:         "lease:" + matchedLease.ID,
+				RequestID:       &ar.ID,
+				GrantID:         &matchedLease.ID,
+				SecretRefs:      ar.SecretRefs,
+				CommandOrAction: &cmdOrAction,
+				Reason:          reasonPtr,
+				Decision:        &decisionStr,
+				ClientIP:        &clientIP,
+				Metadata: map[string]any{
+					"agent_id":   ag.ID,
+					"agent_name": ag.Name,
+					"grant_mode": string(store.GrantModeLease),
+				},
+				CreatedAt: now,
+			}); err != nil {
+				return fmt.Errorf("record request.lease_approved audit event: %w", err)
+			}
+		} else if decision == policy.DecisionAutoApprove {
 			g, err := tx.CreateGrant(ctx, store.CreateGrantParams{
 				ID:              uuid.NewString(),
 				RequestID:       ar.ID,
@@ -256,23 +311,31 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		})
 		if s.notifier != nil {
 			s.dispatchPendingNotification(PendingRequestEvent{
-				RequestID:  createdAR.ID,
-				AgentID:    ag.ID,
-				AgentName:  ag.Name,
-				AgentTags:  append([]string(nil), ag.Tags...),
-				SecretRefs: append([]string(nil), createdAR.SecretRefs...),
-				Mode:       string(createdAR.Mode),
-				Command:    append([]string(nil), createdAR.Command...),
-				Action:     derefString(createdAR.Action),
-				Reason:     derefString(createdAR.Reason),
-				ClientIP:   createdAR.ClientIP,
-				ExpiresAt:  createdAR.ExpiresAt,
-				CreatedAt:  createdAR.CreatedAt,
+				RequestID:   createdAR.ID,
+				AgentID:     ag.ID,
+				AgentName:   ag.Name,
+				AgentTags:   append([]string(nil), ag.Tags...),
+				SecretRefs:  append([]string(nil), createdAR.SecretRefs...),
+				Mode:        string(createdAR.Mode),
+				Command:     append([]string(nil), createdAR.Command...),
+				Action:      derefString(createdAR.Action),
+				Reason:      derefString(createdAR.Reason),
+				ClientIP:    createdAR.ClientIP,
+				AllowLease:  evalRes.AllowLease,
+				MaxLeaseTTL: effectiveMaxLeaseTTL,
+				ExpiresAt:   createdAR.ExpiresAt,
+				CreatedAt:   createdAR.CreatedAt,
 			})
 		}
 	}
 
 	view := toAccessRequestView(createdAR, ag, createdGrant)
+	if createdAR.Status == store.AccessRequestStatusPending {
+		view.AllowLease = evalRes.AllowLease
+		if evalRes.AllowLease && effectiveMaxLeaseTTL > 0 {
+			view.MaxLeaseTTLSeconds = int(effectiveMaxLeaseTTL.Seconds())
+		}
+	}
 	return &view, nil
 }
 
@@ -641,6 +704,7 @@ func toAccessRequestView(ar *store.AccessRequest, ag *store.Agent, g *store.Gran
 			RemainingUses:       g.RemainingUses,
 			ExpiresAt:           g.ExpiresAt,
 			ConsumedAt:          g.ConsumedAt,
+			RevokedAt:           g.RevokedAt,
 			CreatedAt:           g.CreatedAt,
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goatwarden/goatwarden/internal/provider"
@@ -44,20 +45,31 @@ func (s *Service) RedeemRequest(ctx context.Context, ag *store.Agent, reqID, cli
 	}
 	defer s.redeeming.Delete(ar.ID)
 
-	g, err := s.store.GetLatestGrantForRequest(ctx, ar.ID, ag.ID)
+	var g *store.Grant
+	if ar.MatchedGrantID != nil && *ar.MatchedGrantID != "" {
+		g, err = s.store.GetGrantByID(ctx, *ar.MatchedGrantID)
+	} else {
+		g, err = s.store.GetLatestGrantForRequest(ctx, ar.ID, ag.ID)
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, fmt.Errorf("%w: no grant available for access request", ErrGrantNotRedeemable)
 		}
 		return nil, fmt.Errorf("load grant: %w", err)
 	}
-	if g.Mode != store.GrantModeOneShot || g.RemainingUses != 1 || !g.ExpiresAt.After(s.clock.Now().UTC()) {
-		return nil, fmt.Errorf("%w: grant is not an active one-shot grant", ErrGrantNotRedeemable)
+	if g.AgentID != ag.ID || g.RevokedAt != nil || g.RemainingUses <= 0 || !g.ExpiresAt.After(s.clock.Now().UTC()) {
+		return nil, fmt.Errorf("%w: grant is not active", ErrGrantNotRedeemable)
+	}
+	for _, ref := range ar.SecretRefs {
+		if !slices.Contains(g.ScopeSecretRefs, ref) {
+			return nil, fmt.Errorf("%w: grant does not cover secret %q", ErrGrantNotRedeemable, ref)
+		}
 	}
 
 	// Fetch without holding a database transaction or persistently reserving a
 	// use. A failed fetch or Broker restart here leaves the Grant untouched.
-	secrets, err := s.fetchApprovedSecrets(ctx, g.ScopeSecretRefs)
+	// Always fetch strictly ar.SecretRefs (least privilege even under a wider Lease).
+	secrets, err := s.fetchApprovedSecrets(ctx, ar.SecretRefs)
 	if err != nil {
 		s.logger.Warn("secret provider fetch failed during redemption", "request_id", ar.ID, "grant_id", g.ID, "error", err)
 		return nil, fmt.Errorf("%w: %v", ErrProviderFailed, err)
@@ -119,9 +131,9 @@ func (s *Service) finalizeRedemption(
 ) error {
 	return s.store.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
 		// Recheck expiration and revocation after the provider call. Commit the
-		// one-shot use, request status and audit together, before returning secrets.
+		// grant use decrement, request status and audit together, before returning secrets.
 		now := s.clock.Now().UTC()
-		consumedGrant, err := tx.CASConsumeOneShotGrant(ctx, g.ID, now)
+		consumedGrant, err := tx.CASConsumeGrantUse(ctx, g.ID, now)
 		if err != nil {
 			return err
 		}
@@ -145,13 +157,14 @@ func (s *Service) finalizeRedemption(
 			ActorID:         ag.ID,
 			RequestID:       &ar.ID,
 			GrantID:         &g.ID,
-			SecretRefs:      g.ScopeSecretRefs,
+			SecretRefs:      ar.SecretRefs,
 			CommandOrAction: &cmdOrAction,
 			Reason:          ar.Reason,
 			ClientIP:        &clientIP,
 			Metadata: map[string]any{
 				"agent_id":   ag.ID,
 				"agent_name": ag.Name,
+				"grant_mode": string(g.Mode),
 			},
 			CreatedAt: now,
 		}); err != nil {

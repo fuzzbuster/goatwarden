@@ -87,6 +87,10 @@ func (s *Server) registerRoutes() {
 	auditGroup.GET("", s.handleQueryAudit)
 	auditGroup.GET("/verify", s.handleVerifyAudit)
 
+	leases := s.echo.Group("/v1/leases", s.requireApprover)
+	leases.GET("", s.handleListLeases)
+	leases.POST("/:id/revoke", s.handleRevokeLease)
+
 	agentAPI := s.echo.Group("/v1", s.requireAgent)
 	agentAPI.GET("/secrets", s.handleListSecrets)
 	agentAPI.POST("/requests", s.handleCreateRequest)
@@ -109,6 +113,16 @@ func (s *Server) Echo() *echo.Echo {
 // Service returns the underlying Broker domain Service.
 func (s *Server) Service() *broker.Service {
 	return s.svc
+}
+
+// RegisterCallbackRoute mounts an inbound IM/Webhook callback handler under
+// /v1/callbacks/<name>, isolated from Approver Bearer / Web Session auth so
+// each channel enforces its own signature / secret-token verification.
+func (s *Server) RegisterCallbackRoute(name string, h http.Handler) {
+	if h == nil || name == "" {
+		return
+	}
+	s.echo.POST("/v1/callbacks/"+name, echo.WrapHandler(h))
 }
 
 func writeError(c echo.Context, status int, code, message string) error {

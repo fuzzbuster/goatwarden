@@ -123,6 +123,7 @@ func parseTemplates() (map[string]*template.Template, map[string]*template.Templ
 		"login":           {"templates/layout.html", "templates/login.html"},
 		"approvals":       {"templates/layout.html", "templates/approvals.html", "templates/approvals_list_partial.html"},
 		"approval_detail": {"templates/layout.html", "templates/approval_detail.html", "templates/approval_decision_partial.html"},
+		"leases":          {"templates/layout.html", "templates/leases.html"},
 		"audit":           {"templates/layout.html", "templates/audit.html", "templates/audit_table_partial.html"},
 	}
 
@@ -166,6 +167,8 @@ func (u *UI) registerRoutes(e *echo.Echo) {
 	authed.GET("/approvals/:id", u.handleApprovalDetail)
 	authed.POST("/approvals/:id/approve", u.handleApprove, u.requireCSRF)
 	authed.POST("/approvals/:id/deny", u.handleDeny, u.requireCSRF)
+	authed.GET("/leases", u.handleLeasesList)
+	authed.POST("/leases/:id/revoke", u.handleLeaseRevoke, u.requireCSRF)
 	authed.GET("/audit", u.handleAuditView)
 }
 

@@ -34,6 +34,24 @@
         <label for="approve-note">Approval Note (optional)</label>
         <input id="approve-note" name="note" type="text" placeholder="Optional note for Audit Event">
       </div>
+      {{- if .Request.AllowLease}}
+      <div class="form-group">
+        <label for="grant-mode">Grant Mode</label>
+        <select id="grant-mode" name="grant_mode">
+          <option value="one_shot" selected>One-Shot (single use)</option>
+          <option value="lease">Lease (reusable within TTL)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="lease-ttl">Lease TTL (when Lease selected)</label>
+        <select id="lease-ttl" name="lease_ttl">
+          <option value="15m" selected>15 minutes</option>
+          <option value="30m">30 minutes</option>
+          <option value="1h">1 hour</option>
+          <option value="4h">4 hours</option>
+        </select>
+      </div>
+      {{- end}}
       <button type="submit" class="btn btn-approve" style="width:100%;">Approve Access Request</button>
     </form>
 

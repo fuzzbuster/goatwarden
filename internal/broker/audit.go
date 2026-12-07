@@ -12,13 +12,15 @@ import (
 const (
 	AuditEventAgentCreated        = "agent.created"
 	AuditEventAgentRevoked        = "agent.revoked"
-	AuditEventRequestCreated      = "request.created"
-	AuditEventRequestAutoApproved = "request.auto_approved"
-	AuditEventRequestApproved     = "request.approved"
-	AuditEventRequestDenied       = "request.denied"
-	AuditEventRequestExpired      = "request.expired"
-	AuditEventGrantRedeemed       = "grant.redeemed"
-	AuditEventCommandCompleted    = "command.completed"
+	AuditEventRequestCreated       = "request.created"
+	AuditEventRequestAutoApproved  = "request.auto_approved"
+	AuditEventRequestLeaseApproved = "request.lease_approved"
+	AuditEventRequestApproved      = "request.approved"
+	AuditEventRequestDenied        = "request.denied"
+	AuditEventRequestExpired       = "request.expired"
+	AuditEventGrantRedeemed        = "grant.redeemed"
+	AuditEventGrantRevoked         = "grant.revoked"
+	AuditEventCommandCompleted     = "command.completed"
 
 	defaultAuditPageLimit = 50
 	maxAuditPageLimit     = 200

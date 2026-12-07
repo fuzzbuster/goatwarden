@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
@@ -23,6 +24,8 @@ type Rule struct {
 	Modes        []string
 	CommandRegex string
 	Effect       Decision
+	AllowLease   *bool
+	MaxLeaseTTL  time.Duration
 }
 
 type compiledRule struct {
@@ -33,6 +36,8 @@ type compiledRule struct {
 	modes        []string
 	commandRegex *regexp.Regexp
 	effect       Decision
+	allowLease   bool
+	maxLeaseTTL  time.Duration
 }
 
 // Engine evaluates ordered Policy Rules top-to-bottom on first match per Secret Reference,
@@ -113,6 +118,14 @@ func compileRule(idx int, r Rule) (compiledRule, error) {
 	agents := trimNonEmpty(r.Agents)
 	agentTags := trimNonEmpty(r.AgentTags)
 
+	if r.MaxLeaseTTL < 0 {
+		return compiledRule{}, fmt.Errorf("%s: max_lease_ttl must not be negative", label)
+	}
+	allowLease := true
+	if r.AllowLease != nil {
+		allowLease = *r.AllowLease
+	}
+
 	return compiledRule{
 		name:         strings.TrimSpace(r.Name),
 		agents:       agents,
@@ -121,6 +134,8 @@ func compileRule(idx int, r Rule) (compiledRule, error) {
 		modes:        modes,
 		commandRegex: cmdRe,
 		effect:       effect,
+		allowLease:   allowLease,
+		maxLeaseTTL:  r.MaxLeaseTTL,
 	}, nil
 }
 
@@ -141,8 +156,14 @@ func trimNonEmpty(items []string) []string {
 // falling back to DecisionDeny, and aggregates outcomes with deny-first precedence:
 // deny > require_approval > auto_approve.
 func (e *Engine) Evaluate(input EvalInput) Decision {
+	return e.EvaluateDetail(input).Decision
+}
+
+// EvaluateDetail returns the aggregated Policy Decision together with most-restrictive
+// Lease eligibility constraints across all matched Secret References.
+func (e *Engine) EvaluateDetail(input EvalInput) EvalResult {
 	if e == nil || len(input.SecretRefs) == 0 {
-		return DecisionDeny
+		return EvalResult{Decision: DecisionDeny, AllowLease: false}
 	}
 
 	mode := strings.TrimSpace(input.Mode)
@@ -152,19 +173,32 @@ func (e *Engine) Evaluate(input EvalInput) Decision {
 	}
 
 	aggregate := DecisionAutoApprove
+	allowLease := true
+	var minMaxLeaseTTL time.Duration
+
 	for _, ref := range input.SecretRefs {
-		d := e.evaluateSingle(input.Agent, ref, mode, commandStr)
-		if d == DecisionDeny {
-			return DecisionDeny
+		res := e.evaluateSingle(input.Agent, ref, mode, commandStr)
+		if res.Decision == DecisionDeny {
+			return EvalResult{Decision: DecisionDeny, AllowLease: false}
 		}
-		if d == DecisionRequireApproval {
+		if res.Decision == DecisionRequireApproval {
 			aggregate = DecisionRequireApproval
 		}
+		if !res.AllowLease {
+			allowLease = false
+		}
+		if res.MaxLeaseTTL > 0 && (minMaxLeaseTTL == 0 || res.MaxLeaseTTL < minMaxLeaseTTL) {
+			minMaxLeaseTTL = res.MaxLeaseTTL
+		}
 	}
-	return aggregate
+	return EvalResult{
+		Decision:    aggregate,
+		AllowLease:  allowLease,
+		MaxLeaseTTL: minMaxLeaseTTL,
+	}
 }
 
-func (e *Engine) evaluateSingle(agent AgentContext, secretRef, mode, commandStr string) Decision {
+func (e *Engine) evaluateSingle(agent AgentContext, secretRef, mode, commandStr string) EvalResult {
 	for i := range e.rules {
 		r := &e.rules[i]
 		if !r.matchesAgent(agent) {
@@ -176,9 +210,13 @@ func (e *Engine) evaluateSingle(agent AgentContext, secretRef, mode, commandStr 
 		if !r.matchesModeAndCommand(mode, commandStr) {
 			continue
 		}
-		return r.effect
+		return EvalResult{
+			Decision:    r.effect,
+			AllowLease:  r.allowLease,
+			MaxLeaseTTL: r.maxLeaseTTL,
+		}
 	}
-	return DecisionDeny
+	return EvalResult{Decision: DecisionDeny, AllowLease: false}
 }
 
 // EvaluateDiscovery determines the effective policy visible to an Agent for a single

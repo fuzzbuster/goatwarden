@@ -170,3 +170,80 @@ func TestWebApprovalsSSEEndpointAuthAndLiveEvents(t *testing.T) {
 		t.Fatalf("expected request id %q in SSE data, got %q (err=%v)", reqID, dataLine, err)
 	}
 }
+
+func TestWebUILeaseApprovalAndRevocationPage(t *testing.T) {
+	h := newWebHarness(t, false, 12*time.Hour)
+	browser := h.newBrowserClient(false)
+	_, loginResp := h.loginClient(t, browser, testApproverAliceToken, "/approvals")
+	loginResp.Body.Close()
+
+	_, agentKey := h.createAgent("web-lease-agent", []string{"prod"})
+	reqID := h.createAccessRequest(agentKey, map[string]any{
+		"secret_refs": []string{"prod/STRIPE_API_KEY"},
+		"mode":        "cli",
+		"command":     []string{"./billing.sh", "--dry-run"},
+	})
+
+	// Fetch approval detail page to get the session CSRF token and verify Lease selector renders.
+	detailResp, err := browser.Get(h.server.URL + "/approvals/" + reqID)
+	if err != nil {
+		t.Fatalf("GET /approvals/%s: %v", reqID, err)
+	}
+	detailHTML, _ := io.ReadAll(detailResp.Body)
+	detailResp.Body.Close()
+	if detailResp.StatusCode != http.StatusOK || !strings.Contains(string(detailHTML), `name="grant_mode"`) {
+		t.Fatalf("expected approval detail page with lease selector, got %d", detailResp.StatusCode)
+	}
+	sessionCSRF := extractCSRFToken(t, string(detailHTML))
+
+	// Approve via Web form as a 15m Lease Grant.
+	form := url.Values{}
+	form.Set("csrf_token", sessionCSRF)
+	form.Set("grant_mode", "lease")
+	form.Set("lease_ttl", "15m")
+	form.Set("note", "approved lease in web ui")
+	req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/approvals/"+reqID+"/approve", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("HX-Request", "true")
+	resp, err := browser.Do(req)
+	if err != nil {
+		t.Fatalf("POST web lease approve: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "Lease Grant issued") {
+		t.Fatalf("expected 200 with Lease Grant issued, got %d: %s", resp.StatusCode, string(body))
+	}
+
+	// Visit /leases -> renders active Lease with Revoke form.
+	resp, err = browser.Get(h.server.URL + "/leases")
+	if err != nil {
+		t.Fatalf("GET /leases: %v", err)
+	}
+	leasesHTML, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(leasesHTML), "web-lease-agent") || !strings.Contains(string(leasesHTML), "Revoke Lease") {
+		t.Fatalf("expected active lease on /leases page, got %d: %s", resp.StatusCode, string(leasesHTML))
+	}
+
+	// Revoke via POST /leases/:id/revoke with CSRF.
+	leases, err := h.broker.ListLeases(context.Background(), "web-lease-agent", true)
+	if err != nil || len(leases) != 1 {
+		t.Fatalf("expected 1 active lease, got %+v (err=%v)", leases, err)
+	}
+	revokeForm := url.Values{}
+	revokeForm.Set("csrf_token", sessionCSRF)
+	resp, err = browser.PostForm(h.server.URL+"/leases/"+leases[0].ID+"/revoke", revokeForm)
+	if err != nil {
+		t.Fatalf("POST /leases/:id/revoke: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect after lease revoke, got %d", resp.StatusCode)
+	}
+
+	activeAfter, _ := h.broker.ListLeases(context.Background(), "web-lease-agent", true)
+	if len(activeAfter) != 0 {
+		t.Fatalf("expected 0 active leases after revoke, got %d", len(activeAfter))
+	}
+}

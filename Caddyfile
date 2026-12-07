@@ -39,13 +39,14 @@
 	}
 
 	# Ready-to-enable CIDR restriction for Approver & Admin routes:
-	# Uncomment the block below to restrict /v1/admin/*, /v1/approvals/*, /v1/audit*,
-	# /approvals/*, /audit, and Web login routes to private LAN (RFC1918) and
-	# Tailscale (100.64.0.0/10) CIDRs while keeping Agent endpoints (/v1/secrets,
-	# /v1/requests/*) reachable from your Agents.
+	# Uncomment the block below to restrict /v1/admin/*, /v1/approvals/*, /v1/leases*,
+	# /v1/audit*, /approvals/*, /leases*, /audit, and Web login routes to private LAN
+	# (RFC1918) and Tailscale (100.64.0.0/10) CIDRs while keeping Agent endpoints
+	# (/v1/secrets, /v1/requests/*) and signed IM callback webhooks (/v1/callbacks/*)
+	# reachable.
 	#
 	# @approver_restricted {
-	# 	path /v1/admin/* /v1/approvals /v1/approvals/* /v1/audit /v1/audit/* /approvals /approvals/* /audit /audit/* /login /logout
+	# 	path /v1/admin/* /v1/approvals /v1/approvals/* /v1/leases /v1/leases/* /v1/audit /v1/audit/* /approvals /approvals/* /leases /leases/* /audit /audit/* /login /logout
 	# 	not remote_ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10
 	# }
 	# respond @approver_restricted 403

@@ -149,7 +149,19 @@ func (r *repo) CreateAccessRequest(ctx context.Context, p store.CreateAccessRequ
 	if err != nil {
 		return nil, err
 	}
-	return toStoreAccessRequest(row), nil
+	ar := toStoreAccessRequest(row)
+	if p.MatchedGrantID != nil && *p.MatchedGrantID != "" {
+		if _, err := r.sqlExec.ExecContext(
+			ctx,
+			`UPDATE access_requests SET matched_grant_id = ? WHERE id = ?`,
+			*p.MatchedGrantID, ar.ID,
+		); err != nil {
+			return nil, fmt.Errorf("set matched_grant_id: %w", err)
+		}
+		mg := *p.MatchedGrantID
+		ar.MatchedGrantID = &mg
+	}
+	return ar, nil
 }
 
 func (r *repo) GetAccessRequest(ctx context.Context, id string) (*store.AccessRequest, error) {
@@ -167,7 +179,7 @@ func (r *repo) GetAccessRequest(ctx context.Context, id string) (*store.AccessRe
 		return nil, err
 	}
 	ar := toStoreAccessRequest(row)
-	if err := r.populateCompletedAt(ctx, ar); err != nil {
+	if err := r.populateRequestExtras(ctx, ar); err != nil {
 		return nil, err
 	}
 	return ar, nil
@@ -191,27 +203,44 @@ func (r *repo) GetOwnedAccessRequest(ctx context.Context, id, agentID string) (*
 		return nil, err
 	}
 	ar := toStoreAccessRequest(row)
-	if err := r.populateCompletedAt(ctx, ar); err != nil {
+	if err := r.populateRequestExtras(ctx, ar); err != nil {
 		return nil, err
 	}
 	return ar, nil
 }
 
-func (r *repo) populateCompletedAt(ctx context.Context, ar *store.AccessRequest) error {
-	var raw sql.NullTime
+func (r *repo) populateRequestExtras(ctx context.Context, ar *store.AccessRequest) error {
+	var (
+		completedRaw sql.NullTime
+		matchedGrant sql.NullString
+	)
 	if err := r.sqlExec.QueryRowContext(
 		ctx,
-		`SELECT completed_at FROM access_requests WHERE id = ?`,
+		`SELECT completed_at, matched_grant_id FROM access_requests WHERE id = ?`,
 		ar.ID,
-	).Scan(&raw); err != nil {
+	).Scan(&completedRaw, &matchedGrant); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		return err
 	}
-	if raw.Valid {
-		ts := raw.Time.UTC()
+	if completedRaw.Valid {
+		ts := completedRaw.Time.UTC()
 		ar.CompletedAt = &ts
+	}
+	if matchedGrant.Valid && matchedGrant.String != "" {
+		mg := matchedGrant.String
+		ar.MatchedGrantID = &mg
+		if ar.LatestGrant == nil {
+			if g, err := r.GetGrantByID(ctx, mg); err == nil {
+				ar.LatestGrant = g
+			}
+		}
+	}
+	if ar.LatestGrant != nil {
+		if err := r.enrichGrantsRevokedAt(ctx, []*store.Grant{ar.LatestGrant}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -233,7 +262,11 @@ func (r *repo) ListAccessRequests(ctx context.Context, status *store.AccessReque
 	}
 	out := make([]*store.AccessRequest, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, toStoreAccessRequest(row))
+		ar := toStoreAccessRequest(row)
+		if err := r.populateRequestExtras(ctx, ar); err != nil {
+			return nil, err
+		}
+		out = append(out, ar)
 	}
 	return out, nil
 }
@@ -353,8 +386,26 @@ func (r *repo) CreateGrant(ctx context.Context, p store.CreateGrantParams) (*sto
 	return toStoreGrant(row), nil
 }
 
+func (r *repo) GetGrantByID(ctx context.Context, grantID string) (*store.Grant, error) {
+	row, err := r.grants.Query().
+		Where(grant.IDEQ(grantID)).
+		WithAgent().
+		Only(ctx)
+	if err != nil {
+		if ent.IsNotFound(err) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	g := toStoreGrant(row)
+	if err := r.enrichGrantsRevokedAt(ctx, []*store.Grant{g}); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
 func (r *repo) GetLatestGrantForRequest(ctx context.Context, requestID, agentID string) (*store.Grant, error) {
-	q := r.grants.Query().Where(grant.RequestIDEQ(requestID))
+	q := r.grants.Query().Where(grant.RequestIDEQ(requestID)).WithAgent()
 	if agentID != "" {
 		q = q.Where(grant.AgentIDEQ(agentID))
 	}
@@ -365,7 +416,122 @@ func (r *repo) GetLatestGrantForRequest(ctx context.Context, requestID, agentID 
 		}
 		return nil, err
 	}
-	return toStoreGrant(row), nil
+	g := toStoreGrant(row)
+	if err := r.enrichGrantsRevokedAt(ctx, []*store.Grant{g}); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func (r *repo) ListActiveLeaseGrantsByAgent(ctx context.Context, agentID string, now time.Time) ([]*store.Grant, error) {
+	rows, err := r.grants.Query().
+		Where(
+			grant.AgentIDEQ(agentID),
+			grant.ModeEQ(grant.ModeLease),
+			grant.RemainingUsesGT(0),
+			grant.ExpiresAtGT(now.UTC()),
+		).
+		WithAgent().
+		Order(ent.Desc(grant.FieldCreatedAt)).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	candidates := make([]*store.Grant, 0, len(rows))
+	for _, row := range rows {
+		candidates = append(candidates, toStoreGrant(row))
+	}
+	if err := r.enrichGrantsRevokedAt(ctx, candidates); err != nil {
+		return nil, err
+	}
+	active := make([]*store.Grant, 0, len(candidates))
+	for _, g := range candidates {
+		if g.RevokedAt == nil {
+			active = append(active, g)
+		}
+	}
+	return active, nil
+}
+
+func (r *repo) ListLeaseGrants(ctx context.Context, filter store.LeaseFilter) ([]*store.Grant, error) {
+	q := r.grants.Query().
+		Where(grant.ModeEQ(grant.ModeLease)).
+		WithAgent()
+
+	if agentFilter := strings.TrimSpace(filter.Agent); agentFilter != "" {
+		q = q.Where(grant.HasAgentWith(agent.Or(agent.IDEQ(agentFilter), agent.NameEQ(agentFilter))))
+	}
+	if filter.ActiveOnly {
+		now := filter.Now.UTC()
+		q = q.Where(
+			grant.RemainingUsesGT(0),
+			grant.ExpiresAtGT(now),
+		)
+	}
+
+	rows, err := q.Order(ent.Desc(grant.FieldCreatedAt), ent.Desc(grant.FieldID)).All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*store.Grant, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, toStoreGrant(row))
+	}
+	if err := r.enrichGrantsRevokedAt(ctx, out); err != nil {
+		return nil, err
+	}
+	if !filter.ActiveOnly {
+		return out, nil
+	}
+	filtered := make([]*store.Grant, 0, len(out))
+	for _, g := range out {
+		if g.RevokedAt == nil {
+			filtered = append(filtered, g)
+		}
+	}
+	return filtered, nil
+}
+
+func (r *repo) enrichGrantsRevokedAt(ctx context.Context, grants []*store.Grant) error {
+	if len(grants) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(grants))
+	args := make([]any, len(grants))
+	for i, g := range grants {
+		placeholders[i] = "?"
+		args[i] = g.ID
+	}
+	query := fmt.Sprintf(`SELECT id, revoked_at FROM grants WHERE id IN (%s)`, strings.Join(placeholders, ","))
+	rows, err := r.sqlExec.QueryContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("load grants revoked_at: %w", err)
+	}
+	defer rows.Close()
+
+	byID := make(map[string]*time.Time, len(grants))
+	for rows.Next() {
+		var (
+			id  string
+			raw sql.NullTime
+		)
+		if err := rows.Scan(&id, &raw); err != nil {
+			return fmt.Errorf("scan grant revoked_at: %w", err)
+		}
+		if raw.Valid {
+			ts := raw.Time.UTC()
+			byID[id] = &ts
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, g := range grants {
+		if ts, ok := byID[g.ID]; ok {
+			g.RevokedAt = ts
+		}
+	}
+	return nil
 }
 
 func (r *repo) CASConsumeOneShotGrant(ctx context.Context, grantID string, now time.Time) (bool, error) {
@@ -385,6 +551,93 @@ func (r *repo) CASConsumeOneShotGrant(ctx context.Context, grantID string, now t
 		return false, err
 	}
 	return updated == 1, nil
+}
+
+func (r *repo) CASConsumeGrantUse(ctx context.Context, grantID string, now time.Time) (bool, error) {
+	nowUTC := now.UTC()
+	res, err := r.sqlExec.ExecContext(
+		ctx,
+		`UPDATE grants
+		 SET remaining_uses = remaining_uses - 1,
+		     consumed_at = CASE WHEN remaining_uses - 1 = 0 THEN ? ELSE consumed_at END
+		 WHERE id = ?
+		   AND remaining_uses > 0
+		   AND revoked_at IS NULL
+		   AND expires_at > ?
+		   AND EXISTS (
+		     SELECT 1 FROM agents WHERE agents.id = grants.agent_id AND agents.revoked_at IS NULL
+		   )`,
+		nowUTC, grantID, nowUTC,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected == 1, nil
+}
+
+func (r *repo) CASRevokeGrant(ctx context.Context, grantID string, revokedAt time.Time) (*store.Grant, bool, error) {
+	g, err := r.GetGrantByID(ctx, grantID)
+	if err != nil {
+		return nil, false, err
+	}
+	if g.RevokedAt != nil {
+		return g, false, nil
+	}
+	nowUTC := revokedAt.UTC()
+	res, err := r.sqlExec.ExecContext(
+		ctx,
+		`UPDATE grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
+		nowUTC, grantID,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, err
+	}
+	g.RevokedAt = &nowUTC
+	return g, affected == 1, nil
+}
+
+func (r *repo) RecordNotificationMessage(ctx context.Context, msg store.NotificationMessage) error {
+	_, err := r.sqlExec.ExecContext(
+		ctx,
+		`INSERT INTO notification_messages (id, request_id, channel, target_id, message_id, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		msg.ID, msg.RequestID, msg.Channel, msg.TargetID, msg.MessageID, msg.CreatedAt.UTC(),
+	)
+	return err
+}
+
+func (r *repo) ListNotificationMessagesByRequest(ctx context.Context, requestID string) ([]*store.NotificationMessage, error) {
+	rows, err := r.sqlExec.QueryContext(
+		ctx,
+		`SELECT id, request_id, channel, target_id, message_id, created_at
+		 FROM notification_messages
+		 WHERE request_id = ?
+		 ORDER BY created_at ASC`,
+		requestID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*store.NotificationMessage
+	for rows.Next() {
+		var m store.NotificationMessage
+		if err := rows.Scan(&m.ID, &m.RequestID, &m.Channel, &m.TargetID, &m.MessageID, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		m.CreatedAt = m.CreatedAt.UTC()
+		out = append(out, &m)
+	}
+	return out, rows.Err()
 }
 
 func (r *repo) CreateAuditEvent(ctx context.Context, p store.CreateAuditEventParams) (*store.AuditEvent, error) {
@@ -812,10 +1065,15 @@ func toStoreGrant(row *ent.Grant) *store.Grant {
 	if row == nil {
 		return nil
 	}
+	agentName := ""
+	if row.Edges.Agent != nil {
+		agentName = row.Edges.Agent.Name
+	}
 	return &store.Grant{
 		ID:                  row.ID,
 		RequestID:           row.RequestID,
 		AgentID:             row.AgentID,
+		AgentName:           agentName,
 		Mode:                store.GrantMode(row.Mode),
 		ScopeSecretRefs:     append([]string(nil), row.ScopeSecretRefs...),
 		ScopeCommandPattern: row.ScopeCommandPattern,

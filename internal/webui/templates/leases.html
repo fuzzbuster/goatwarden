@@ -1,0 +1,58 @@
+{{define "content"}}
+<div class="page-header">
+  <div>
+    <h1>Lease Grants</h1>
+    <p class="muted" style="margin:0.2rem 0 0;">Active and historical reusable Lease Grants across Agents.</p>
+  </div>
+</div>
+
+<nav class="tabs" aria-label="Lease filter">
+  <a class="tab{{if .ActiveOnly}} active{{end}}" href="/leases?active_only=true">Active Only</a>
+  <a class="tab{{if not .ActiveOnly}} active{{end}}" href="/leases?active_only=false">All Leases</a>
+</nav>
+
+{{- if eq (len .Leases) 0}}
+<div class="card empty-state">
+  <p>No Lease Grants found.</p>
+</div>
+{{- else}}
+{{- range .Leases}}
+<article class="card">
+  <div class="page-header" style="margin-bottom:0.5rem;">
+    <div>
+      <strong>{{if .AgentName}}{{.AgentName}}{{else}}{{.AgentID}}{{end}}</strong>
+      {{- if .Active}}
+      <span class="badge badge-approved" style="margin-left:0.5rem;">active</span>
+      {{- else if .RevokedAt}}
+      <span class="badge badge-denied" style="margin-left:0.5rem;">revoked</span>
+      {{- else}}
+      <span class="badge badge-neutral" style="margin-left:0.5rem;">inactive</span>
+      {{- end}}
+    </div>
+    <div>
+      {{- if .Active}}
+      <form method="POST" action="/leases/{{.ID}}/revoke" style="margin:0;">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <button type="submit" class="btn btn-sm btn-deny">Revoke Lease</button>
+      </form>
+      {{- end}}
+    </div>
+  </div>
+  <div>
+    <span class="muted">Secret References:</span>
+    <ul class="pill-list">
+      {{- range .ScopeSecretRefs}}
+      <li class="pill">{{.}}</li>
+      {{- end}}
+    </ul>
+  </div>
+  <p class="muted mono" style="margin:0.5rem 0 0;">
+    ID: {{.ID}}
+    &middot; Uses: {{.RemainingUses}}/{{.MaxUses}} remaining
+    {{- if .ScopeCommandPattern}} &middot; Scope: {{.ScopeCommandPattern}}{{- end}}
+    &middot; Expires: {{.ExpiresAt.UTC.Format "2006-01-02 15:04:05 UTC"}}
+  </p>
+</article>
+{{- end}}
+{{- end}}
+{{end}}

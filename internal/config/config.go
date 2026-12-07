@@ -48,6 +48,9 @@ type ServerConfig struct {
 	RequestDefaultTTL         time.Duration `yaml:"request_default_ttl"`
 	RequestMaxTTL             time.Duration `yaml:"request_max_ttl"`
 	GrantTTL                  time.Duration `yaml:"grant_ttl"`
+	LeaseDefaultTTL           time.Duration `yaml:"lease_default_ttl"`
+	LeaseMaxTTL               time.Duration `yaml:"lease_max_ttl"`
+	LeaseDefaultMaxUses       int           `yaml:"lease_default_max_uses"`
 	MaxPendingPerAgent        int           `yaml:"max_pending_per_agent"`
 	RequestRateLimitPerMinute int           `yaml:"request_rate_limit_per_minute"`
 	RequestRateLimitBurst     int           `yaml:"request_rate_limit_burst"`
@@ -93,21 +96,31 @@ type PolicyConfig struct {
 }
 
 type PolicyRuleConfig struct {
-	Name         string   `yaml:"name"`
-	Agents       []string `yaml:"agents"`
-	AgentTags    []string `yaml:"agent_tags"`
-	SecretRefs   []string `yaml:"secret_refs"`
-	Modes        []string `yaml:"modes"`
-	CommandRegex string   `yaml:"command_regex"`
-	Effect       string   `yaml:"effect"`
+	Name         string        `yaml:"name"`
+	Agents       []string      `yaml:"agents"`
+	AgentTags    []string      `yaml:"agent_tags"`
+	SecretRefs   []string      `yaml:"secret_refs"`
+	Modes        []string      `yaml:"modes"`
+	CommandRegex string        `yaml:"command_regex"`
+	Effect       string        `yaml:"effect"`
+	AllowLease   *bool         `yaml:"allow_lease"`
+	MaxLeaseTTL  time.Duration `yaml:"max_lease_ttl"`
 }
 
-// NotifiersConfig configures outbound Notifier channels invoked when an Access Request enters pending.
+// NotifiersConfig configures outbound Notifier channels and interactive IM approval channels.
 type NotifiersConfig struct {
-	Timeout  time.Duration           `yaml:"timeout"`
-	Webhooks []WebhookNotifierConfig `yaml:"webhooks"`
-	Telegram *TelegramNotifierConfig `yaml:"telegram"`
-	Feishu   *FeishuNotifierConfig   `yaml:"feishu"`
+	Timeout         time.Duration           `yaml:"timeout"`
+	LeasePresets    []time.Duration         `yaml:"lease_presets"`
+	Webhooks        []WebhookNotifierConfig `yaml:"webhooks"`
+	WebhookCallback *WebhookCallbackConfig  `yaml:"webhook_callback"`
+	Telegram        *TelegramNotifierConfig `yaml:"telegram"`
+	Feishu          *FeishuNotifierConfig   `yaml:"feishu"`
+}
+
+// WebhookCallbackConfig enables inbound Standard Webhooks signed approval callbacks.
+type WebhookCallbackConfig struct {
+	Secret       string            `yaml:"secret"`
+	AllowedUsers map[string]string `yaml:"allowed_users"`
 }
 
 type WebhookNotifierConfig struct {
@@ -115,23 +128,37 @@ type WebhookNotifierConfig struct {
 	URL     string            `yaml:"url"`
 	Secret  string            `yaml:"secret"`
 	Headers map[string]string `yaml:"headers"`
+	Events  []string          `yaml:"events"`
 	Timeout time.Duration     `yaml:"timeout"`
 }
 
 type TelegramNotifierConfig struct {
-	Name       string        `yaml:"name"`
-	BotToken   string        `yaml:"bot_token"`
-	ChatID     string        `yaml:"chat_id"`
-	ChatIDs    []string      `yaml:"chat_ids"`
-	APIBaseURL string        `yaml:"api_base_url"`
-	Timeout    time.Duration `yaml:"timeout"`
+	Name          string            `yaml:"name"`
+	BotToken      string            `yaml:"bot_token"`
+	ChatID        string            `yaml:"chat_id"`
+	ChatIDs       []string          `yaml:"chat_ids"`
+	APIBaseURL    string            `yaml:"api_base_url"`
+	Interactive   bool              `yaml:"interactive"`
+	ReceiveMode   string            `yaml:"receive_mode"`
+	WebhookSecret string            `yaml:"webhook_secret"`
+	AllowedUsers  map[string]string `yaml:"allowed_users"`
+	Timeout       time.Duration     `yaml:"timeout"`
 }
 
 type FeishuNotifierConfig struct {
-	Name       string        `yaml:"name"`
-	WebhookURL string        `yaml:"webhook_url"`
-	Secret     string        `yaml:"secret"`
-	Timeout    time.Duration `yaml:"timeout"`
+	Name              string            `yaml:"name"`
+	WebhookURL        string            `yaml:"webhook_url"`
+	Secret            string            `yaml:"secret"`
+	AppID             string            `yaml:"app_id"`
+	AppSecret         string            `yaml:"app_secret"`
+	VerificationToken string            `yaml:"verification_token"`
+	EncryptKey        string            `yaml:"encrypt_key"`
+	ReceiveMode       string            `yaml:"receive_mode"`
+	ChatIDs           []string          `yaml:"chat_ids"`
+	OpenIDs           []string          `yaml:"open_ids"`
+	BaseURL           string            `yaml:"base_url"`
+	AllowedUsers      map[string]string `yaml:"allowed_users"`
+	Timeout           time.Duration     `yaml:"timeout"`
 }
 
 // Load reads and validates a Broker YAML configuration file from disk.
@@ -192,8 +219,16 @@ func (c *Config) resolveSecretRefs() error {
 			c.Notifiers.Webhooks[i].Headers[k] = resolved
 		}
 	}
+	if c.Notifiers.WebhookCallback != nil {
+		if c.Notifiers.WebhookCallback.Secret, err = resolveSecretValue(c.Notifiers.WebhookCallback.Secret, "notifiers.webhook_callback.secret"); err != nil {
+			return err
+		}
+	}
 	if c.Notifiers.Telegram != nil {
 		if c.Notifiers.Telegram.BotToken, err = resolveSecretValue(c.Notifiers.Telegram.BotToken, "notifiers.telegram.bot_token"); err != nil {
+			return err
+		}
+		if c.Notifiers.Telegram.WebhookSecret, err = resolveSecretValue(c.Notifiers.Telegram.WebhookSecret, "notifiers.telegram.webhook_secret"); err != nil {
 			return err
 		}
 	}
@@ -202,6 +237,18 @@ func (c *Config) resolveSecretRefs() error {
 			return err
 		}
 		if c.Notifiers.Feishu.Secret, err = resolveSecretValue(c.Notifiers.Feishu.Secret, "notifiers.feishu.secret"); err != nil {
+			return err
+		}
+		if c.Notifiers.Feishu.AppID, err = resolveSecretValue(c.Notifiers.Feishu.AppID, "notifiers.feishu.app_id"); err != nil {
+			return err
+		}
+		if c.Notifiers.Feishu.AppSecret, err = resolveSecretValue(c.Notifiers.Feishu.AppSecret, "notifiers.feishu.app_secret"); err != nil {
+			return err
+		}
+		if c.Notifiers.Feishu.VerificationToken, err = resolveSecretValue(c.Notifiers.Feishu.VerificationToken, "notifiers.feishu.verification_token"); err != nil {
+			return err
+		}
+		if c.Notifiers.Feishu.EncryptKey, err = resolveSecretValue(c.Notifiers.Feishu.EncryptKey, "notifiers.feishu.encrypt_key"); err != nil {
 			return err
 		}
 	}
@@ -324,6 +371,8 @@ func (p PolicyConfig) BuildEngine() (*policy.Engine, error) {
 			Modes:        r.Modes,
 			CommandRegex: r.CommandRegex,
 			Effect:       policy.Decision(r.Effect),
+			AllowLease:   r.AllowLease,
+			MaxLeaseTTL:  r.MaxLeaseTTL,
 		})
 	}
 	return policy.NewEngine(rules)
@@ -387,6 +436,14 @@ func (c *Config) validateNotifiers() error {
 		if wh.Timeout < 0 {
 			return fmt.Errorf("notifiers.webhooks[%d].timeout must not be negative", i)
 		}
+		for _, ev := range wh.Events {
+			switch strings.ToLower(strings.TrimSpace(ev)) {
+			case "", "*", "all", "pending", "approved", "denied", "expired",
+				"access_request.pending", "access_request.approved", "access_request.denied", "access_request.expired":
+			default:
+				return fmt.Errorf("notifiers.webhooks[%d].events: unsupported event %q", i, ev)
+			}
+		}
 	}
 	if tg := c.Notifiers.Telegram; tg != nil {
 		if strings.TrimSpace(tg.BotToken) == "" {
@@ -402,10 +459,36 @@ func (c *Config) validateNotifiers() error {
 		if tg.Timeout < 0 {
 			return fmt.Errorf("notifiers.telegram.timeout must not be negative")
 		}
+		if rm := strings.ToLower(strings.TrimSpace(tg.ReceiveMode)); rm != "" && rm != "polling" && rm != "webhook" && rm != "none" {
+			return fmt.Errorf("notifiers.telegram.receive_mode must be polling, webhook, or none")
+		}
+	}
+	if wc := c.Notifiers.WebhookCallback; wc != nil {
+		if strings.TrimSpace(wc.Secret) == "" {
+			return fmt.Errorf("notifiers.webhook_callback.secret must not be empty")
+		}
 	}
 	if fs := c.Notifiers.Feishu; fs != nil {
-		if err := validateHTTPURL(fs.WebhookURL, "notifiers.feishu.webhook_url"); err != nil {
-			return err
+		isApp := strings.TrimSpace(fs.AppID) != "" || strings.TrimSpace(fs.AppSecret) != ""
+		if isApp {
+			if strings.TrimSpace(fs.AppID) == "" || strings.TrimSpace(fs.AppSecret) == "" {
+				return fmt.Errorf("notifiers.feishu app mode requires both app_id and app_secret")
+			}
+			if len(fs.ChatIDs) == 0 && len(fs.OpenIDs) == 0 {
+				return fmt.Errorf("notifiers.feishu app mode requires at least one chat_ids or open_ids entry")
+			}
+			if rm := strings.ToLower(strings.TrimSpace(fs.ReceiveMode)); rm != "" && rm != "websocket" && rm != "webhook" && rm != "none" {
+				return fmt.Errorf("notifiers.feishu.receive_mode must be websocket, webhook, or none")
+			}
+			if strings.TrimSpace(fs.BaseURL) != "" {
+				if err := validateHTTPURL(fs.BaseURL, "notifiers.feishu.base_url"); err != nil {
+					return err
+				}
+			}
+		} else {
+			if err := validateHTTPURL(fs.WebhookURL, "notifiers.feishu.webhook_url"); err != nil {
+				return err
+			}
 		}
 		if fs.Timeout < 0 {
 			return fmt.Errorf("notifiers.feishu.timeout must not be negative")

@@ -161,8 +161,9 @@ func TestBackendLayerImportBoundaries(t *testing.T) {
 	checkDir("internal/broker", []string{entPkg, echoPkg}, false)
 	// Store interfaces/models must remain free of ORM (ent) and HTTP framework (echo).
 	checkDir("internal/store", []string{entPkg, echoPkg}, false)
-	// Transport, WebUI, CLI, and deploy layers must never import internal/ent directly.
+	// Transport, IMChannel, WebUI, CLI, and deploy layers must never import internal/ent directly.
 	checkDir("internal/api", []string{entPkg}, false)
+	checkDir("internal/imchannel", []string{entPkg}, false)
 	checkDir("internal/webui", []string{entPkg}, false)
 	checkDir("internal/cli", []string{entPkg}, false)
 	checkDir("deploy", []string{entPkg}, false)

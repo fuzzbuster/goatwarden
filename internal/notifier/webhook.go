@@ -8,10 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-resty/resty/v2"
+	"github.com/goatwarden/goatwarden/internal/clock"
+	"github.com/google/uuid"
+	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
 )
 
 const (
@@ -26,17 +30,21 @@ type WebhookOptions struct {
 	URL        string
 	Secret     string
 	Headers    map[string]string
+	Clock      clock.Clock
 	Timeout    time.Duration
 	HTTPClient *http.Client
 }
 
 // WebhookNotifier sends structured JSON Access Request alerts via HTTP POST,
-// optionally signed with HMAC-SHA256.
+// signed with both Standard Webhooks headers (webhook-id, webhook-timestamp,
+// webhook-signature) and the legacy X-Goatwarden-Signature-256 HMAC header.
 type WebhookNotifier struct {
 	name    string
 	url     string
 	secret  string
+	signer  *standardwebhooks.Webhook
 	headers map[string]string
+	clock   clock.Clock
 	timeout time.Duration
 	client  *resty.Client
 }
@@ -58,6 +66,20 @@ type webhookPayload struct {
 	CreatedAt   string   `json:"created_at"`
 }
 
+// NewStandardWebhook creates a Standard Webhooks signer/verifier from either a
+// standard "whsec_<base64>" secret or an arbitrary raw secret string.
+func NewStandardWebhook(secret string) (*standardwebhooks.Webhook, error) {
+	if secret == "" {
+		return nil, standardwebhooks.ErrEmptySecret
+	}
+	if strings.HasPrefix(secret, "whsec_") {
+		if wh, err := standardwebhooks.NewWebhook(secret); err == nil {
+			return wh, nil
+		}
+	}
+	return standardwebhooks.NewWebhookRaw([]byte(secret))
+}
+
 // NewWebhookNotifier constructs a Generic JSON Webhook Notifier.
 func NewWebhookNotifier(opts WebhookOptions) (*WebhookNotifier, error) {
 	targetURL, err := validateHTTPURL(opts.URL, "webhook url")
@@ -67,6 +89,18 @@ func NewWebhookNotifier(opts WebhookOptions) (*WebhookNotifier, error) {
 	name := strings.TrimSpace(opts.Name)
 	if name == "" {
 		name = "webhook"
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = clock.RealClock{}
+	}
+
+	var signer *standardwebhooks.Webhook
+	if opts.Secret != "" {
+		signer, err = NewStandardWebhook(opts.Secret)
+		if err != nil {
+			return nil, fmt.Errorf("webhook %q init standard webhooks signer: %w", name, err)
+		}
 	}
 
 	var headers map[string]string
@@ -83,7 +117,9 @@ func NewWebhookNotifier(opts WebhookOptions) (*WebhookNotifier, error) {
 		name:    name,
 		url:     targetURL,
 		secret:  opts.Secret,
+		signer:  signer,
 		headers: headers,
+		clock:   clk,
 		timeout: opts.Timeout,
 		client:  newRestyClient(opts.HTTPClient, opts.Timeout),
 	}, nil
@@ -136,6 +172,16 @@ func (w *WebhookNotifier) Notify(ctx context.Context, req PendingRequest) error 
 		mac := hmac.New(sha256.New, []byte(w.secret))
 		mac.Write(body)
 		r.SetHeader(webhookSignatureHeader, "sha256="+hex.EncodeToString(mac.Sum(nil)))
+
+		if w.signer != nil {
+			msgID := "msg_" + uuid.NewString()
+			ts := w.clock.Now().UTC()
+			if sig, signErr := w.signer.Sign(msgID, ts, body); signErr == nil {
+				r.SetHeader(standardwebhooks.HeaderWebhookID, msgID)
+				r.SetHeader(standardwebhooks.HeaderWebhookTimestamp, strconv.FormatInt(ts.Unix(), 10))
+				r.SetHeader(standardwebhooks.HeaderWebhookSignature, sig)
+			}
+		}
 	}
 
 	resp, err := r.Post(w.url)

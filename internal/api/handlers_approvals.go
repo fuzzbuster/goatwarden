@@ -5,13 +5,19 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/labstack/echo/v4"
 )
 
 type decisionBody struct {
-	Note string `json:"note"`
+	Note                string `json:"note"`
+	GrantMode           string `json:"grant_mode"`
+	LeaseTTL            string `json:"lease_ttl"`
+	MaxUses             int    `json:"max_uses"`
+	ScopeCommandPattern string `json:"scope_command_pattern"`
 }
 
 type listApprovalsResponse struct {
@@ -72,10 +78,26 @@ func (s *Server) handleDecision(c echo.Context, approve bool) error {
 	)
 	if approve {
 		action = "approve"
-		view, err = s.svc.ApproveRequest(c.Request().Context(), reqID, approverID, body.Note, clientIP)
+		var leaseTTL time.Duration
+		if rawTTL := strings.TrimSpace(body.LeaseTTL); rawTTL != "" {
+			d, parseErr := time.ParseDuration(rawTTL)
+			if parseErr != nil {
+				return writeError(c, http.StatusBadRequest, "invalid_request", "invalid lease_ttl duration")
+			}
+			leaseTTL = d
+		}
+		view, err = s.svc.ApproveRequestWithOptions(c.Request().Context(), reqID, approverID, body.Note, clientIP, broker.ApproveOptions{
+			GrantMode:           body.GrantMode,
+			LeaseTTL:            leaseTTL,
+			MaxUses:             body.MaxUses,
+			ScopeCommandPattern: body.ScopeCommandPattern,
+			Channel:             "api",
+		})
 	} else {
 		action = "deny"
-		view, err = s.svc.DenyRequest(c.Request().Context(), reqID, approverID, body.Note, clientIP)
+		view, err = s.svc.DenyRequestWithOptions(c.Request().Context(), reqID, approverID, body.Note, clientIP, broker.DenyOptions{
+			Channel: "api",
+		})
 	}
 	if err != nil {
 		return s.writeDecisionError(c, reqID, action, err)
