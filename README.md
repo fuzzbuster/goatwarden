@@ -27,7 +27,7 @@ flowchart LR
 ```
 
 - **Agents never talk to the Secret Provider**: Only the Broker holds Secret Provider credentials on the internal network. Agents reference logical **Secret References** (`<namespace>/<KEY>`), keeping Infisical workspace IDs, environments, and paths hidden.
-- **Separate Access Requests & Grants**: Modeling `AccessRequest` and `Grant` separately enables single-use `one_shot` Grants today and time-bounded reusable `lease` Grants later without schema rewrites.
+- **Separate Access Requests & Grants**: Modeling `AccessRequest` and `Grant` separately enables both single-use `one_shot` Grants and scoped, time-bounded reusable `lease` Grants with per-use audit trails and instant revocation.
 
 ## Security Model
 

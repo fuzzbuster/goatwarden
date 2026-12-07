@@ -27,7 +27,7 @@ flowchart LR
 ```
 
 - **Agent 永不直连 Secret Provider**：只有 Broker 在内网中持有 Secret Provider 凭据；Agent 仅通过逻辑 **Secret Reference**（`<namespace>/<KEY>`）访问密钥，完全隔离 Infisical 的 workspaceId、environment 和 secretPath。
-- **Access Request 与 Grant 分离建模**：当前 MVP 签发一次性 `one_shot` Grant，底层数据模型已为后续按时间窗口复用的 `lease` Grant 预留结构，升级无需重构表结构。
+- **Access Request 与 Grant 分离建模**：同时支持一次性 `one_shot` Grant 与带范围/TTL/次数限制的可复用 `lease` Grant，每次复用均记录独立审计事件并支持随时吊销。
 
 ## 安全边界
 

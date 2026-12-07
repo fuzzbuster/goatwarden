@@ -24,12 +24,13 @@ const (
 	telegramSecretHeader   = "X-Telegram-Bot-Api-Secret-Token"
 )
 
-// TelegramOptions configures the interactive Telegram Bot Channel.
+// TelegramOptions configures the Telegram Bot Channel (interactive or one-way).
 type TelegramOptions struct {
 	BotToken      string
 	ChatIDs       []string
 	APIBaseURL    string
-	ReceiveMode   string // "polling" (default) or "webhook"
+	OneWay        bool   // when true, omits inline keyboard buttons and disables inbound callbacks
+	ReceiveMode   string // "polling" (default), "webhook", or "none"
 	WebhookSecret string
 	Timeout       time.Duration
 	PollTimeout   int // seconds for getUpdates long poll (default 25)
@@ -37,13 +38,14 @@ type TelegramOptions struct {
 	Logger        *slog.Logger
 }
 
-// TelegramChannel sends interactive inline-keyboard approval messages, receives
-// callback queries via outbound long-polling (getUpdates) or inbound Webhook,
-// answers callbacks, and edits messages upon terminal decisions.
+// TelegramChannel sends HTML approval messages (with optional inline-keyboard
+// buttons), receives callback queries via outbound long-polling (getUpdates) or
+// inbound Webhook, answers callbacks, and edits messages upon terminal decisions.
 type TelegramChannel struct {
 	botToken      string
 	chatIDs       []string
 	baseURL       string
+	oneWay        bool
 	receiveMode   string
 	webhookSecret string
 	timeout       time.Duration
@@ -72,7 +74,9 @@ func NewTelegramChannel(opts TelegramOptions) (*TelegramChannel, error) {
 		baseURL = defaultTelegramAPIBase
 	}
 	mode := strings.ToLower(strings.TrimSpace(opts.ReceiveMode))
-	if mode == "" {
+	if opts.OneWay {
+		mode = "none"
+	} else if mode == "" {
 		mode = "polling"
 	}
 	if mode != "polling" && mode != "webhook" && mode != "none" {
@@ -103,6 +107,7 @@ func NewTelegramChannel(opts TelegramOptions) (*TelegramChannel, error) {
 		botToken:      token,
 		chatIDs:       chatIDs,
 		baseURL:       baseURL,
+		oneWay:        opts.OneWay,
 		receiveMode:   mode,
 		webhookSecret: strings.TrimSpace(opts.WebhookSecret),
 		timeout:       timeout,
@@ -250,10 +255,14 @@ func formatShortDuration(d time.Duration) string {
 	return fmt.Sprintf("%ds", int(d/time.Second))
 }
 
-// SendApproval sends an interactive Telegram HTML message with inline approval buttons.
+// SendApproval sends a Telegram HTML approval alert (with inline approval
+// buttons unless configured as one-way).
 func (t *TelegramChannel) SendApproval(ctx context.Context, prompt ApprovalPrompt) ([]DeliveredMessage, error) {
 	text := formatTelegramPromptHTML(prompt)
-	kb := buildTelegramKeyboard(prompt)
+	var kb *tgInlineKeyboardMarkup
+	if !t.oneWay {
+		kb = buildTelegramKeyboard(prompt)
+	}
 
 	var (
 		delivered []DeliveredMessage
@@ -265,7 +274,7 @@ func (t *TelegramChannel) SendApproval(ctx context.Context, prompt ApprovalPromp
 			errs = append(errs, err)
 			continue
 		}
-		if msgID > 0 {
+		if !t.oneWay && msgID > 0 {
 			delivered = append(delivered, DeliveredMessage{
 				Channel:   t.Name(),
 				TargetID:  chatID,
@@ -531,6 +540,10 @@ func formatTelegramPromptHTML(prompt ApprovalPrompt) string {
 	}
 	fmt.Fprintf(&b, "<b>Request ID:</b> <code>%s</code>\n", html.EscapeString(prompt.RequestID))
 	fmt.Fprintf(&b, "<b>Expires:</b> %s", html.EscapeString(prompt.ExpiresAt.UTC().Format(time.RFC3339)))
+	if rawURL := strings.TrimSpace(prompt.ApprovalURL); rawURL != "" {
+		escapedURL := html.EscapeString(rawURL)
+		fmt.Fprintf(&b, "\n<b>Review:</b> <a href=\"%s\">%s</a>", escapedURL, escapedURL)
+	}
 	return b.String()
 }
 

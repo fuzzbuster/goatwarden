@@ -15,11 +15,24 @@ import (
 	"github.com/go-resty/resty/v2"
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
-	"github.com/goatwarden/goatwarden/internal/notifier"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/google/uuid"
 	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
 )
+
+// NewStandardWebhook creates a Standard Webhooks signer/verifier from either a
+// standard "whsec_<base64>" secret or an arbitrary raw secret string.
+func NewStandardWebhook(secret string) (*standardwebhooks.Webhook, error) {
+	if secret == "" {
+		return nil, standardwebhooks.ErrEmptySecret
+	}
+	if strings.HasPrefix(secret, "whsec_") {
+		if wh, err := standardwebhooks.NewWebhook(secret); err == nil {
+			return wh, nil
+		}
+	}
+	return standardwebhooks.NewWebhookRaw([]byte(secret))
+}
 
 const (
 	webhookEventHeader     = "X-Goatwarden-Event"
@@ -137,7 +150,7 @@ func NewStandardWebhookChannel(opts StandardWebhookOptions) (*StandardWebhookCha
 
 	var signer *standardwebhooks.Webhook
 	if opts.Secret != "" {
-		signer, err = notifier.NewStandardWebhook(opts.Secret)
+		signer, err = NewStandardWebhook(opts.Secret)
 		if err != nil {
 			return nil, fmt.Errorf("webhook channel %q init signer: %w", name, err)
 		}

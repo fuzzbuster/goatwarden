@@ -84,7 +84,7 @@ func TestServicePureDomainLifecycleWithoutHTTP(t *testing.T) {
 		t.Fatalf("expected pending request, got %q", req.Status)
 	}
 
-	approved, err := svc.ApproveRequest(ctx, req.ID, "alice", "lgtm", "127.0.0.1")
+	approved, err := svc.ApproveRequest(ctx, req.ID, "alice", "lgtm", "127.0.0.1", broker.ApproveOptions{})
 	if err != nil {
 		t.Fatalf("ApproveRequest: %v", err)
 	}

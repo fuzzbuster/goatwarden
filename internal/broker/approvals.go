@@ -196,27 +196,17 @@ func (s *Service) GetApproval(ctx context.Context, requestID string) (*AccessReq
 	return &view, nil
 }
 
-// ApproveRequest atomically transitions a pending, non-expired Access Request to approved,
-// issues a single-use one_shot Grant, records a request.approved Audit Event, and wakes
-// any long-polling Agents waiting on the request.
-func (s *Service) ApproveRequest(ctx context.Context, requestID, approverID, note, clientIP string) (*AccessRequestView, error) {
-	return s.ApproveRequestWithOptions(ctx, requestID, approverID, note, clientIP, ApproveOptions{})
-}
-
-// ApproveRequestWithOptions atomically approves a pending Access Request and issues
-// either a one_shot Grant (default) or a scoped, time-bounded Lease Grant.
-func (s *Service) ApproveRequestWithOptions(ctx context.Context, requestID, approverID, note, clientIP string, opts ApproveOptions) (*AccessRequestView, error) {
+// ApproveRequest atomically approves a pending Access Request and issues
+// either a one_shot Grant (default) or a scoped, time-bounded Lease Grant,
+// records a request.approved Audit Event, and notifies waiting Agents/channels.
+func (s *Service) ApproveRequest(ctx context.Context, requestID, approverID, note, clientIP string, opts ApproveOptions) (*AccessRequestView, error) {
 	return s.decideRequest(ctx, requestID, approverID, note, clientIP, true, opts)
 }
 
 // DenyRequest atomically transitions a pending, non-expired Access Request to denied,
-// records a request.denied Audit Event, and wakes any long-polling Agents waiting on it.
-func (s *Service) DenyRequest(ctx context.Context, requestID, approverID, note, clientIP string) (*AccessRequestView, error) {
-	return s.DenyRequestWithOptions(ctx, requestID, approverID, note, clientIP, DenyOptions{})
-}
-
-// DenyRequestWithOptions denies a pending Access Request while recording optional channel attribution.
-func (s *Service) DenyRequestWithOptions(ctx context.Context, requestID, approverID, note, clientIP string, opts DenyOptions) (*AccessRequestView, error) {
+// records a request.denied Audit Event (with optional channel attribution), and notifies
+// waiting Agents/channels.
+func (s *Service) DenyRequest(ctx context.Context, requestID, approverID, note, clientIP string, opts DenyOptions) (*AccessRequestView, error) {
 	return s.decideRequest(ctx, requestID, approverID, note, clientIP, false, ApproveOptions{
 		Channel:  opts.Channel,
 		IMUserID: opts.IMUserID,

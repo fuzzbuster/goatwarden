@@ -55,10 +55,17 @@ func newTestHarness(t *testing.T, secrets map[string]map[string]string) *testHar
 	clk := clock.NewFake(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
+	autoEngine, err := policy.NewEngine([]policy.Rule{
+		{Name: "test-auto-all", SecretRefs: []string{"**"}, Effect: policy.DecisionAutoApprove},
+	})
+	if err != nil {
+		t.Fatalf("build auto policy engine: %v", err)
+	}
+
 	svc, err := broker.New(broker.Options{
 		Store:    st,
 		Provider: mem,
-		Policy:   policy.AutoApproveEvaluator{},
+		Policy:   autoEngine,
 		Clock:    clk,
 		Logger:   logger,
 		Approvers: []config.ApproverConfig{

@@ -33,7 +33,7 @@ A formal ask submitted by an Agent to use one or more Secret References for a de
 _Avoid_: Ticket, approval job, fetch call
 
 **Grant**:
-The short-lived authorization issued when an Access Request is approved (either by a human Approver or an automatic Policy Rule). Starts as single-use (One-Shot) and is shaped to support time-bounded reuse (Lease) later.
+The short-lived authorization issued when an Access Request is approved (either by a human Approver or an automatic Policy Rule), supporting single-use (`one_shot`) or scoped time-bounded reusable (`lease`) modes.
 _Avoid_: Token, session, pass
 
 **Approver**:

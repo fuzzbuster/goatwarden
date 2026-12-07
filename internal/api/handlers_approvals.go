@@ -86,7 +86,7 @@ func (s *Server) handleDecision(c echo.Context, approve bool) error {
 			}
 			leaseTTL = d
 		}
-		view, err = s.svc.ApproveRequestWithOptions(c.Request().Context(), reqID, approverID, body.Note, clientIP, broker.ApproveOptions{
+		view, err = s.svc.ApproveRequest(c.Request().Context(), reqID, approverID, body.Note, clientIP, broker.ApproveOptions{
 			GrantMode:           body.GrantMode,
 			LeaseTTL:            leaseTTL,
 			MaxUses:             body.MaxUses,
@@ -95,7 +95,7 @@ func (s *Server) handleDecision(c echo.Context, approve bool) error {
 		})
 	} else {
 		action = "deny"
-		view, err = s.svc.DenyRequestWithOptions(c.Request().Context(), reqID, approverID, body.Note, clientIP, broker.DenyOptions{
+		view, err = s.svc.DenyRequest(c.Request().Context(), reqID, approverID, body.Note, clientIP, broker.DenyOptions{
 			Channel: "api",
 		})
 	}

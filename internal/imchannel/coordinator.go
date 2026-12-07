@@ -8,17 +8,27 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
-	"github.com/goatwarden/goatwarden/internal/notifier"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/google/uuid"
 	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
 )
+
+// BuildApprovalURL returns the Web approval page link for an Access Request.
+func BuildApprovalURL(externalURL, requestID string) string {
+	base := strings.TrimRight(strings.TrimSpace(externalURL), "/")
+	path := "/approvals/" + url.PathEscape(strings.TrimSpace(requestID))
+	if base == "" {
+		return path
+	}
+	return base + path
+}
 
 // ApprovalPrompt is the normalized pending Access Request passed to interactive IM channels.
 type ApprovalPrompt struct {
@@ -96,7 +106,7 @@ type BackgroundChannel interface {
 // ActionHandler processes normalized interactive actions from a Channel.
 type ActionHandler func(ctx context.Context, action Action) ActionOutcome
 
-// CoordinatorOptions configures an interactive IM Coordinator.
+// CoordinatorOptions configures a unified notification and interactive IM Coordinator.
 type CoordinatorOptions struct {
 	Service      *broker.Service
 	Store        store.Store
@@ -104,16 +114,16 @@ type CoordinatorOptions struct {
 	Logger       *slog.Logger
 	ExternalURL  string
 	Channels     []Channel
-	Fallback     broker.PendingNotifier
 	AllowedUsers map[string]map[string]string // channel -> im_user_id -> approver_id
 	LeasePresets []time.Duration
 	Timeout      time.Duration
 }
 
-// Coordinator fans out pending Access Requests to interactive IM channels (plus
-// any one-way fallback Notifiers), authenticates inbound button clicks against
-// explicit per-channel Approver allowlists, invokes Broker CAS decisions, and
-// synchronizes terminal state across all delivered IM messages/cards.
+// Coordinator fans out pending Access Requests to all configured channels
+// (Standard Webhooks, Telegram, Feishu App, and Feishu custom bot webhooks),
+// authenticates inbound button clicks against explicit per-channel Approver
+// allowlists, invokes Broker CAS decisions, and synchronizes terminal state
+// across all delivered messages/cards.
 type Coordinator struct {
 	svc          *broker.Service
 	store        store.Store
@@ -122,7 +132,6 @@ type Coordinator struct {
 	externalURL  string
 	channels     map[string]Channel
 	channelOrder []Channel
-	fallback     broker.PendingNotifier
 	allowedUsers map[string]map[string]string
 	leasePresets []time.Duration
 	timeout      time.Duration
@@ -185,7 +194,6 @@ func NewCoordinator(opts CoordinatorOptions) (*Coordinator, error) {
 		externalURL:  strings.TrimSpace(opts.ExternalURL),
 		channels:     chMap,
 		channelOrder: order,
-		fallback:     opts.Fallback,
 		allowedUsers: allowed,
 		leasePresets: presets,
 		timeout:      timeout,
@@ -230,7 +238,7 @@ func (c *Coordinator) NotifyPending(ctx context.Context, event broker.PendingReq
 		ClientIP:     event.ClientIP,
 		RiskLevel:    event.RiskLevel,
 		RiskReasons:  append([]string(nil), event.RiskReasons...),
-		ApprovalURL:  notifier.BuildApprovalURL(c.externalURL, event.RequestID),
+		ApprovalURL:  BuildApprovalURL(c.externalURL, event.RequestID),
 		AllowLease:   event.AllowLease && len(presets) > 0,
 		LeasePresets: presets,
 		ExpiresAt:    event.ExpiresAt,
@@ -246,11 +254,24 @@ func (c *Coordinator) NotifyPending(ctx context.Context, event broker.PendingReq
 	for _, ch := range c.channelOrder {
 		channel := ch
 		wg.Go(func() {
+			defer func() {
+				if r := recover(); r != nil {
+					c.logger.Error("im channel panicked during send",
+						"channel", channel.Name(),
+						"request_id", event.RequestID,
+						"panic", r,
+					)
+					mu.Lock()
+					errs = append(errs, fmt.Errorf("channel %q panicked: %v", channel.Name(), r))
+					mu.Unlock()
+				}
+			}()
+
 			sendCtx, cancel := context.WithTimeout(ctx, c.timeout)
 			defer cancel()
 			delivered, err := channel.SendApproval(sendCtx, prompt)
 			if err != nil {
-				c.logger.Error("interactive im channel send failed",
+				c.logger.Error("im channel send failed",
 					"channel", channel.Name(),
 					"request_id", event.RequestID,
 					"error", err,
@@ -278,16 +299,6 @@ func (c *Coordinator) NotifyPending(ctx context.Context, event broker.PendingReq
 						"error", recErr,
 					)
 				}
-			}
-		})
-	}
-
-	if c.fallback != nil {
-		wg.Go(func() {
-			if err := c.fallback.NotifyPending(ctx, event); err != nil {
-				mu.Lock()
-				errs = append(errs, err)
-				mu.Unlock()
 			}
 		})
 	}
@@ -333,7 +344,7 @@ func (c *Coordinator) HandleAction(ctx context.Context, action Action) ActionOut
 		err  error
 	)
 	if action.Approve {
-		view, err = c.svc.ApproveRequestWithOptions(ctx, action.RequestID, approverID, action.Note, action.ClientIP, broker.ApproveOptions{
+		view, err = c.svc.ApproveRequest(ctx, action.RequestID, approverID, action.Note, action.ClientIP, broker.ApproveOptions{
 			GrantMode:           action.GrantMode,
 			LeaseTTL:            action.LeaseTTL,
 			MaxUses:             action.MaxUses,
@@ -342,7 +353,7 @@ func (c *Coordinator) HandleAction(ctx context.Context, action Action) ActionOut
 			IMUserID:            action.IMUserID,
 		})
 	} else {
-		view, err = c.svc.DenyRequestWithOptions(ctx, action.RequestID, approverID, action.Note, action.ClientIP, broker.DenyOptions{
+		view, err = c.svc.DenyRequest(ctx, action.RequestID, approverID, action.Note, action.ClientIP, broker.DenyOptions{
 			Channel:  action.Channel,
 			IMUserID: action.IMUserID,
 		})
@@ -402,7 +413,7 @@ func (c *Coordinator) OnRequestTerminal(ctx context.Context, view broker.AccessR
 
 	update := ApprovalUpdate{
 		View:        view,
-		ApprovalURL: notifier.BuildApprovalURL(c.externalURL, view.ID),
+		ApprovalURL: BuildApprovalURL(c.externalURL, view.ID),
 	}
 
 	var wg sync.WaitGroup
@@ -434,7 +445,7 @@ func (c *Coordinator) OnRequestTerminal(ctx context.Context, view broker.AccessR
 // deduplicates replayed webhook-ids within a 10-minute window, and dispatches
 // valid approval/denial actions through Coordinator.HandleAction.
 func (c *Coordinator) StandardWebhookCallbackHandler(secret string) (http.Handler, error) {
-	verifier, err := notifier.NewStandardWebhook(secret)
+	verifier, err := NewStandardWebhook(secret)
 	if err != nil {
 		return nil, fmt.Errorf("init standard webhook callback verifier: %w", err)
 	}

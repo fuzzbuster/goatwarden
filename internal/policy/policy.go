@@ -47,19 +47,3 @@ type Evaluator interface {
 type DetailEvaluator interface {
 	EvaluateDetail(input EvalInput) EvalResult
 }
-
-// AutoApproveEvaluator approves every Access Request unconditionally.
-// Used in tests that do not focus on Policy Rule enforcement.
-type AutoApproveEvaluator struct{}
-
-func (AutoApproveEvaluator) Evaluate(_ EvalInput) Decision {
-	return DecisionAutoApprove
-}
-
-func (AutoApproveEvaluator) EvaluateDetail(_ EvalInput) EvalResult {
-	return EvalResult{Decision: DecisionAutoApprove, AllowLease: true}
-}
-
-func (AutoApproveEvaluator) EvaluateDiscovery(_ AgentContext, _ string) Decision {
-	return DecisionAutoApprove
-}

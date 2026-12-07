@@ -560,25 +560,6 @@ func (r *repo) enrichGrantsRevokedAt(ctx context.Context, grants []*store.Grant)
 	return nil
 }
 
-func (r *repo) CASConsumeOneShotGrant(ctx context.Context, grantID string, now time.Time) (bool, error) {
-	updated, err := r.grants.Update().
-		Where(
-			grant.IDEQ(grantID),
-			grant.ModeEQ(grant.ModeOneShot),
-			grant.RemainingUsesEQ(1),
-			grant.ConsumedAtIsNil(),
-			grant.ExpiresAtGT(now),
-			grant.HasAgentWith(agent.RevokedAtIsNil()),
-		).
-		SetRemainingUses(0).
-		SetConsumedAt(now).
-		Save(ctx)
-	if err != nil {
-		return false, err
-	}
-	return updated == 1, nil
-}
-
 func (r *repo) CASConsumeGrantUse(ctx context.Context, grantID string, now time.Time) (bool, error) {
 	nowUTC := now.UTC()
 	res, err := r.sqlExec.ExecContext(

@@ -20,9 +20,9 @@ import (
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
 	"github.com/goatwarden/goatwarden/internal/imchannel"
-	"github.com/goatwarden/goatwarden/internal/notifier"
 	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
+	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/goatwarden/goatwarden/internal/store/entstore"
 	standardwebhooks "github.com/standard-webhooks/standard-webhooks/libraries/go"
 )
@@ -55,7 +55,7 @@ func TestTelegramCallbackDataEncodingFits64Bytes(t *testing.T) {
 func TestStandardWebhookOutboundAndInboundCallbackVerification(t *testing.T) {
 	const rawSecret = "whsec_c2VjcmV0X2tleV9mb3Jfc3RhbmRhcmRfd2ViaG9va3M="
 
-	// 1. Verify outbound notifier.WebhookNotifier emits valid Standard Webhooks headers.
+	// 1. Verify outbound StandardWebhookChannel emits valid Standard Webhooks headers + legacy HMAC.
 	var (
 		gotHeaders http.Header
 		gotBody    []byte
@@ -68,15 +68,15 @@ func TestStandardWebhookOutboundAndInboundCallbackVerification(t *testing.T) {
 	defer receiver.Close()
 
 	clk := clock.RealClock{}
-	whNotifier, err := notifier.NewWebhookNotifier(notifier.WebhookOptions{
+	whCh, err := imchannel.NewStandardWebhookChannel(imchannel.StandardWebhookOptions{
 		URL:    receiver.URL,
 		Secret: rawSecret,
 		Clock:  clk,
 	})
 	if err != nil {
-		t.Fatalf("NewWebhookNotifier: %v", err)
+		t.Fatalf("NewStandardWebhookChannel: %v", err)
 	}
-	if err := whNotifier.Notify(context.Background(), notifier.PendingRequest{
+	if _, err := whCh.SendApproval(context.Background(), imchannel.ApprovalPrompt{
 		RequestID:   "req-sw-1",
 		AgentID:     "ag-1",
 		AgentName:   "ops",
@@ -87,7 +87,7 @@ func TestStandardWebhookOutboundAndInboundCallbackVerification(t *testing.T) {
 		ExpiresAt:   time.Now().Add(5 * time.Minute),
 		CreatedAt:   time.Now(),
 	}); err != nil {
-		t.Fatalf("Notify: %v", err)
+		t.Fatalf("SendApproval: %v", err)
 	}
 	verifier, err := standardwebhooks.NewWebhook(rawSecret)
 	if err != nil {
@@ -663,5 +663,129 @@ func TestStandardWebhookChannelFullBidirectionalLifecycleChallengeAndReplayDedup
 	reasons, _ := highEv.payload["risk_reasons"].([]any)
 	if highEv.payload["risk_level"] != "high" || len(reasons) == 0 || highEv.payload["allow_lease"] != false {
 		t.Fatalf("expected high-risk payload with risk_reasons and allow_lease=false, got %+v", highEv.payload)
+	}
+}
+
+type panickingChannel struct{}
+
+func (panickingChannel) Name() string { return "panic-ch" }
+func (panickingChannel) SendApproval(_ context.Context, _ imchannel.ApprovalPrompt) ([]imchannel.DeliveredMessage, error) {
+	panic("boom")
+}
+func (panickingChannel) UpdateApproval(_ context.Context, _ store.NotificationMessage, _ imchannel.ApprovalUpdate) error {
+	return nil
+}
+
+func TestOneWayFeishuWebhookTelegramAndCoordinatorPanicIsolation(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		gotFeishu   map[string]any
+		gotTelegram map[string]any
+	)
+	mockAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(body, &m)
+		mu.Lock()
+		switch {
+		case r.URL.Path == "/feishu":
+			gotFeishu = m
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"msg":"ok"}`))
+		case strings.HasPrefix(r.URL.Path, "/bot"):
+			gotTelegram = m
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":77}}`))
+		default:
+			http.NotFound(w, r)
+		}
+		mu.Unlock()
+	}))
+	defer mockAPI.Close()
+
+	ctx := context.Background()
+	st, err := entstore.OpenSQLite(ctx, filepath.Join(t.TempDir(), "oneway.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	clk := clock.NewFake(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+	eng, _ := policy.NewEngine([]policy.Rule{{Name: "prod", SecretRefs: []string{"prod/*"}, Effect: policy.DecisionRequireApproval}})
+	svc, err := broker.New(broker.Options{
+		Store:      st,
+		Provider:   provider.NewMemoryProvider(map[string]map[string]string{"prod": {"KEY": "val"}}),
+		Policy:     eng,
+		Namespaces: []string{"prod"},
+		Clock:      clk,
+		Logger:     slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		Approvers:  []config.ApproverConfig{{ID: "alice", Token: "tok"}},
+	})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
+
+	fsCh, err := imchannel.NewFeishuWebhookChannel(imchannel.FeishuWebhookOptions{
+		WebhookURL: mockAPI.URL + "/feishu",
+		Secret:     "feishu_secret",
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatalf("NewFeishuWebhookChannel: %v", err)
+	}
+	tgCh, err := imchannel.NewTelegramChannel(imchannel.TelegramOptions{
+		BotToken:   "123:ONEWAY",
+		ChatIDs:    []string{"-1009"},
+		APIBaseURL: mockAPI.URL,
+		OneWay:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewTelegramChannel(one-way): %v", err)
+	}
+
+	coord, err := imchannel.NewCoordinator(imchannel.CoordinatorOptions{
+		Service:     svc,
+		Store:       st,
+		Clock:       clk,
+		Logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		ExternalURL: "https://gw.example",
+		Channels:    []imchannel.Channel{panickingChannel{}, fsCh, tgCh},
+	})
+	if err != nil {
+		t.Fatalf("NewCoordinator: %v", err)
+	}
+
+	// Panic in panickingChannel must be isolated so Feishu and Telegram still deliver!
+	notifyErr := coord.NotifyPending(ctx, broker.PendingRequestEvent{
+		RequestID:   "req-oneway-1",
+		AgentID:     "ag-1",
+		AgentName:   "ops",
+		SecretRefs:  []string{"prod/KEY"},
+		Mode:        "cli",
+		Command:     []string{"sh", "-c", "env"},
+		RiskLevel:   "high",
+		RiskReasons: []string{"shell wrapper"},
+		ExpiresAt:   clk.Now().Add(5 * time.Minute),
+		CreatedAt:   clk.Now(),
+	})
+	if notifyErr == nil || !strings.Contains(notifyErr.Error(), "panicked") {
+		t.Fatalf("expected isolated panic error returned, got %v", notifyErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotFeishu["timestamp"] != "1796119200" || gotFeishu["sign"] == "" {
+		t.Fatalf("feishu webhook missing timestamp/sign: %+v", gotFeishu)
+	}
+	card, _ := gotFeishu["card"].(map[string]any)
+	header, _ := card["header"].(map[string]any)
+	if header["template"] != "red" {
+		t.Fatalf("expected red feishu header on high risk, got %+v", header)
+	}
+	if _, hasMarkup := gotTelegram["reply_markup"]; hasMarkup {
+		t.Fatalf("one-way telegram message must omit inline reply_markup: %+v", gotTelegram)
+	}
+	if text, _ := gotTelegram["text"].(string); !strings.Contains(text, "HIGH RISK") || !strings.Contains(text, "https://gw.example/approvals/req-oneway-1") {
+		t.Fatalf("unexpected one-way telegram text: %q", text)
 	}
 }

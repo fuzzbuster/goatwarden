@@ -1015,7 +1015,7 @@ func TestAuditViewerFilteringPaginationHTMXAndZeroSecrets(t *testing.T) {
 		"command":     []string{"stripe", "charges", "list"},
 		"reason":      "audit test stripe",
 	})
-	if _, err := h.broker.ApproveRequest(context.Background(), alphaReqID, "alice", "approved for audit test", "127.0.0.1"); err != nil {
+	if _, err := h.broker.ApproveRequest(context.Background(), alphaReqID, "alice", "approved for audit test", "127.0.0.1", broker.ApproveOptions{}); err != nil {
 		t.Fatalf("ApproveRequest: %v", err)
 	}
 	redeemReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/v1/requests/"+alphaReqID+"/redeem", nil)
@@ -1061,7 +1061,7 @@ func TestAuditViewerFilteringPaginationHTMXAndZeroSecrets(t *testing.T) {
 		"mode":        "cli",
 		"command":     []string{"psql", "-c", "SELECT 1"},
 	})
-	if _, err := h.broker.DenyRequest(context.Background(), betaDenyID, "alice", "denied in audit test", "127.0.0.1"); err != nil {
+	if _, err := h.broker.DenyRequest(context.Background(), betaDenyID, "alice", "denied in audit test", "127.0.0.1", broker.DenyOptions{}); err != nil {
 		t.Fatalf("DenyRequest: %v", err)
 	}
 

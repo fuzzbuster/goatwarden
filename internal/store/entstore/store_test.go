@@ -286,7 +286,7 @@ func TestRunInTxRollbackAndConcurrentCASGrantConsumptionAndCompleteGuard(t *test
 		wg.Go(func() {
 			<-start
 			err := st.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
-				ok, err := tx.CASConsumeOneShotGrant(ctx, "grant-1", now.Add(5*time.Second))
+				ok, err := tx.CASConsumeGrantUse(ctx, "grant-1", now.Add(5*time.Second))
 				if err != nil {
 					return err
 				}

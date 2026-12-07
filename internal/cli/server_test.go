@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,12 +180,25 @@ provider:
 	}
 }
 
-func TestBuildPendingNotifierWiresAllAdaptersFromYAMLConfig(t *testing.T) {
-	var webhookHits, telegramHits, feishuHits atomic.Int32
-	var gotWebhookURL, gotTelegramText, gotFeishuBody string
+func TestBuildServerWiresAllChannelsFromYAMLConfig(t *testing.T) {
+	var (
+		mu                                       sync.Mutex
+		webhookHits, telegramHits, feishuHits    atomic.Int32
+		gotWebhookURL, gotTelegramText, gotFeishu string
+		allDelivered                             = make(chan struct{}, 1)
+	)
+	checkDone := func() {
+		if webhookHits.Load() >= 1 && telegramHits.Load() >= 1 && feishuHits.Load() >= 1 {
+			select {
+			case allDelivered <- struct{}{}:
+			default:
+			}
+		}
+	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
 		switch {
 		case r.URL.Path == "/webhook":
 			webhookHits.Add(1)
@@ -202,34 +216,39 @@ func TestBuildPendingNotifierWiresAllAdaptersFromYAMLConfig(t *testing.T) {
 			_ = json.Unmarshal(body, &p)
 			gotTelegramText = p.Text
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":10}}`))
 		case r.URL.Path == "/feishu":
 			feishuHits.Add(1)
-			gotFeishuBody = string(body)
+			gotFeishu = string(body)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"code":0,"msg":"success"}`))
 		default:
 			http.NotFound(w, r)
 		}
+		mu.Unlock()
+		checkDone()
 	}))
 	defer srv.Close()
-
-	// Empty notifiers config yields nil dispatcher.
-	emptyCfg, err := config.Parse([]byte(``))
-	if err != nil {
-		t.Fatalf("parse empty config: %v", err)
-	}
-	nilNotifier, err := cli.BuildPendingNotifier(emptyCfg.Notifiers, emptyCfg.Server.ExternalURL, clock.RealClock{}, slog.New(slog.NewJSONHandler(io.Discard, nil)))
-	if err != nil {
-		t.Fatalf("BuildPendingNotifier(empty): %v", err)
-	}
-	if nilNotifier != nil {
-		t.Fatalf("expected nil PendingNotifier when no notifiers configured")
-	}
 
 	rawYAML := fmt.Sprintf(`
 server:
   external_url: "https://gw.internal.example"
+web:
+  session_secret: "0123456789abcdef0123456789abcdef"
+  cookie_secure: false
+approvers:
+  - id: "alice"
+    token: "tok-alice"
+provider:
+  type: "memory"
+  static:
+    prod:
+      DEPLOY_KEY: "secret-val"
+policy:
+  rules:
+    - name: "prod-approval"
+      secret_refs: ["prod/*"]
+      effect: "require_approval"
 notifiers:
   timeout: 2s
   webhooks:
@@ -249,39 +268,54 @@ notifiers:
 		t.Fatalf("config.Parse failed: %v", err)
 	}
 
-	clk := clock.NewFake(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
-	pn, err := cli.BuildPendingNotifier(cfg.Notifiers, cfg.Server.ExternalURL, clk, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	ctx := context.Background()
+	st, err := entstore.OpenSQLite(ctx, filepath.Join(t.TempDir(), "wired.db"))
 	if err != nil {
-		t.Fatalf("BuildPendingNotifier failed: %v", err)
+		t.Fatalf("OpenSQLite: %v", err)
 	}
-	if pn == nil {
-		t.Fatalf("expected non-nil PendingNotifier")
+	t.Cleanup(func() { _ = st.Close() })
+
+	clk := clock.NewFake(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+	apiSrv, err := cli.BuildServer(cfg, st, clk, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("BuildServer failed: %v", err)
 	}
 
-	if err := pn.NotifyPending(context.Background(), broker.PendingRequestEvent{
-		RequestID:  "req-wired-99",
-		AgentID:    "ag-1",
-		AgentName:  "release-agent",
+	svc := apiSrv.Service()
+	createdAg, err := svc.CreateAgent(ctx, broker.CreateAgentInput{Name: "release-agent", ApproverID: "alice"})
+	if err != nil {
+		t.Fatalf("CreateAgent: %v", err)
+	}
+	ag, err := svc.AuthenticateAgent(ctx, createdAg.APIKey)
+	if err != nil {
+		t.Fatalf("AuthenticateAgent: %v", err)
+	}
+	req, err := svc.CreateRequest(ctx, ag, broker.CreateRequestInput{
 		SecretRefs: []string{"prod/DEPLOY_KEY"},
 		Mode:       "cli",
 		Command:    []string{"./deploy.sh"},
-		ExpiresAt:  clk.Now().Add(5 * time.Minute),
-		CreatedAt:  clk.Now(),
-	}); err != nil {
-		t.Fatalf("NotifyPending failed: %v", err)
+		ClientIP:   "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateRequest: %v", err)
 	}
 
-	if webhookHits.Load() != 1 || telegramHits.Load() != 1 || feishuHits.Load() != 1 {
-		t.Fatalf("expected 1 hit each (webhook=%d telegram=%d feishu=%d)", webhookHits.Load(), telegramHits.Load(), feishuHits.Load())
+	select {
+	case <-allDelivered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for all channels (webhook=%d telegram=%d feishu=%d)", webhookHits.Load(), telegramHits.Load(), feishuHits.Load())
 	}
-	wantURL := "https://gw.internal.example/approvals/req-wired-99"
+
+	wantURL := "https://gw.internal.example/approvals/" + req.ID
+	mu.Lock()
+	defer mu.Unlock()
 	if gotWebhookURL != wantURL {
 		t.Fatalf("webhook approval_url = %q, want %q", gotWebhookURL, wantURL)
 	}
 	if !strings.Contains(gotTelegramText, wantURL) {
 		t.Fatalf("telegram text missing approval url %q: %s", wantURL, gotTelegramText)
 	}
-	if !strings.Contains(gotFeishuBody, wantURL) || !strings.Contains(gotFeishuBody, `"timestamp":"1796119200"`) {
-		t.Fatalf("feishu body missing approval url or deterministic timestamp: %s", gotFeishuBody)
+	if !strings.Contains(gotFeishu, wantURL) || !strings.Contains(gotFeishu, `"timestamp":"1796119200"`) {
+		t.Fatalf("feishu body missing approval url or deterministic timestamp: %s", gotFeishu)
 	}
 }

@@ -17,7 +17,6 @@ import (
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
 	"github.com/goatwarden/goatwarden/internal/imchannel"
-	"github.com/goatwarden/goatwarden/internal/notifier"
 	"github.com/goatwarden/goatwarden/internal/provider"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/goatwarden/goatwarden/internal/store/entstore"
@@ -180,11 +179,10 @@ func buildNotifiersAndIMChannels(
 	logger *slog.Logger,
 ) (broker.PendingNotifier, func(context.Context), error) {
 	var (
-		oneWayTargets []notifier.Notifier
-		channels      []imchannel.Channel
-		allowedUsers  = make(map[string]map[string]string)
-		tgChannel     *imchannel.TelegramChannel
-		fsChannel     *imchannel.FeishuAppChannel
+		channels     []imchannel.Channel
+		allowedUsers = make(map[string]map[string]string)
+		tgChannel    *imchannel.TelegramChannel
+		fsChannel    *imchannel.FeishuAppChannel
 	)
 
 	callbackURL := ""
@@ -227,34 +225,24 @@ func buildNotifiersAndIMChannels(
 		if timeout <= 0 {
 			timeout = cfg.Timeout
 		}
-		if tg.Interactive || len(tg.AllowedUsers) > 0 || strings.TrimSpace(tg.ReceiveMode) != "" {
-			ch, err := imchannel.NewTelegramChannel(imchannel.TelegramOptions{
-				BotToken:      tg.BotToken,
-				ChatIDs:       tg.ChatIDs,
-				APIBaseURL:    tg.APIBaseURL,
-				ReceiveMode:   tg.ReceiveMode,
-				WebhookSecret: tg.WebhookSecret,
-				Timeout:       timeout,
-				Logger:        logger,
-			})
-			if err != nil {
-				return nil, nil, fmt.Errorf("build interactive telegram channel: %w", err)
-			}
+		interactive := tg.Interactive || len(tg.AllowedUsers) > 0 || strings.TrimSpace(tg.ReceiveMode) != ""
+		ch, err := imchannel.NewTelegramChannel(imchannel.TelegramOptions{
+			BotToken:      tg.BotToken,
+			ChatIDs:       tg.ChatIDs,
+			APIBaseURL:    tg.APIBaseURL,
+			OneWay:        !interactive,
+			ReceiveMode:   tg.ReceiveMode,
+			WebhookSecret: tg.WebhookSecret,
+			Timeout:       timeout,
+			Logger:        logger,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("build telegram channel: %w", err)
+		}
+		channels = append(channels, ch)
+		if interactive {
 			tgChannel = ch
-			channels = append(channels, ch)
 			allowedUsers[ch.Name()] = tg.AllowedUsers
-		} else {
-			n, err := notifier.NewTelegramNotifier(notifier.TelegramOptions{
-				Name:       tg.Name,
-				BotToken:   tg.BotToken,
-				ChatIDs:    tg.ChatIDs,
-				APIBaseURL: tg.APIBaseURL,
-				Timeout:    timeout,
-			})
-			if err != nil {
-				return nil, nil, fmt.Errorf("build telegram notifier: %w", err)
-			}
-			oneWayTargets = append(oneWayTargets, n)
 		}
 	}
 
@@ -283,7 +271,7 @@ func buildNotifiersAndIMChannels(
 			channels = append(channels, ch)
 			allowedUsers[ch.Name()] = fs.AllowedUsers
 		} else {
-			n, err := notifier.NewFeishuNotifier(notifier.FeishuOptions{
+			ch, err := imchannel.NewFeishuWebhookChannel(imchannel.FeishuWebhookOptions{
 				Name:       fs.Name,
 				WebhookURL: fs.WebhookURL,
 				Secret:     fs.Secret,
@@ -291,20 +279,10 @@ func buildNotifiersAndIMChannels(
 				Timeout:    timeout,
 			})
 			if err != nil {
-				return nil, nil, fmt.Errorf("build feishu notifier: %w", err)
+				return nil, nil, fmt.Errorf("build feishu webhook channel: %w", err)
 			}
-			oneWayTargets = append(oneWayTargets, n)
+			channels = append(channels, ch)
 		}
-	}
-
-	var fallback broker.PendingNotifier
-	if len(oneWayTargets) > 0 {
-		fallback = notifier.NewDispatcher(notifier.DispatcherOptions{
-			ExternalURL: externalURL,
-			Notifiers:   oneWayTargets,
-			Timeout:     cfg.Timeout,
-			Logger:      logger,
-		})
 	}
 
 	if cfg.WebhookCallback != nil {
@@ -312,7 +290,7 @@ func buildNotifiersAndIMChannels(
 	}
 
 	if len(channels) == 0 && cfg.WebhookCallback == nil {
-		return fallback, nil, nil
+		return nil, nil, nil
 	}
 
 	coord, err := imchannel.NewCoordinator(imchannel.CoordinatorOptions{
@@ -322,7 +300,6 @@ func buildNotifiersAndIMChannels(
 		Logger:       logger,
 		ExternalURL:  externalURL,
 		Channels:     channels,
-		Fallback:     fallback,
 		AllowedUsers: allowedUsers,
 		LeasePresets: cfg.LeasePresets,
 		Timeout:      cfg.Timeout,
@@ -372,87 +349,6 @@ func BuildSecretProvider(cfg config.ProviderConfig, clk clock.Clock) (provider.S
 	default:
 		return nil, fmt.Errorf("unsupported secret provider type %q", cfg.Type)
 	}
-}
-
-// BuildPendingNotifier constructs the configured outbound Notifiers and wraps
-// them in a multi-Notifier fan-out Dispatcher implementing broker.PendingNotifier.
-// Returns nil when no Notifiers are configured.
-func BuildPendingNotifier(
-	cfg config.NotifiersConfig,
-	externalURL string,
-	clk clock.Clock,
-	logger *slog.Logger,
-) (broker.PendingNotifier, error) {
-	var targets []notifier.Notifier
-
-	for i, wh := range cfg.Webhooks {
-		name := strings.TrimSpace(wh.Name)
-		if name == "" {
-			name = fmt.Sprintf("webhook-%d", i+1)
-		}
-		timeout := wh.Timeout
-		if timeout <= 0 {
-			timeout = cfg.Timeout
-		}
-		n, err := notifier.NewWebhookNotifier(notifier.WebhookOptions{
-			Name:    name,
-			URL:     wh.URL,
-			Secret:  wh.Secret,
-			Headers: wh.Headers,
-			Timeout: timeout,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("build webhook notifier %q: %w", name, err)
-		}
-		targets = append(targets, n)
-	}
-
-	if tg := cfg.Telegram; tg != nil {
-		timeout := tg.Timeout
-		if timeout <= 0 {
-			timeout = cfg.Timeout
-		}
-		n, err := notifier.NewTelegramNotifier(notifier.TelegramOptions{
-			Name:       tg.Name,
-			BotToken:   tg.BotToken,
-			ChatIDs:    tg.ChatIDs,
-			APIBaseURL: tg.APIBaseURL,
-			Timeout:    timeout,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("build telegram notifier: %w", err)
-		}
-		targets = append(targets, n)
-	}
-
-	if fs := cfg.Feishu; fs != nil {
-		timeout := fs.Timeout
-		if timeout <= 0 {
-			timeout = cfg.Timeout
-		}
-		n, err := notifier.NewFeishuNotifier(notifier.FeishuOptions{
-			Name:       fs.Name,
-			WebhookURL: fs.WebhookURL,
-			Secret:     fs.Secret,
-			Clock:      clk,
-			Timeout:    timeout,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("build feishu notifier: %w", err)
-		}
-		targets = append(targets, n)
-	}
-
-	if len(targets) == 0 {
-		return nil, nil
-	}
-
-	return notifier.NewDispatcher(notifier.DispatcherOptions{
-		ExternalURL: externalURL,
-		Notifiers:   targets,
-		Timeout:     cfg.Timeout,
-		Logger:      logger,
-	}), nil
 }
 
 func newLogger(levelStr string) *slog.Logger {

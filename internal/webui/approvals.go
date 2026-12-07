@@ -185,7 +185,7 @@ func (u *UI) handleDecision(c echo.Context, approve bool) error {
 			}
 			maxUses = v
 		}
-		view, err = u.broker.ApproveRequestWithOptions(ctx, reqID, sess.ApproverID, note, clientIP, broker.ApproveOptions{
+		view, err = u.broker.ApproveRequest(ctx, reqID, sess.ApproverID, note, clientIP, broker.ApproveOptions{
 			GrantMode:           grantMode,
 			LeaseTTL:            leaseTTL,
 			MaxUses:             maxUses,
@@ -193,7 +193,7 @@ func (u *UI) handleDecision(c echo.Context, approve bool) error {
 			Channel:             "web",
 		})
 	} else {
-		view, err = u.broker.DenyRequestWithOptions(ctx, reqID, sess.ApproverID, note, clientIP, broker.DenyOptions{
+		view, err = u.broker.DenyRequest(ctx, reqID, sess.ApproverID, note, clientIP, broker.DenyOptions{
 			Channel: "web",
 		})
 	}

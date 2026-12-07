@@ -42,7 +42,6 @@ type Repository interface {
 	GetLatestGrantForRequest(ctx context.Context, requestID, agentID string) (*Grant, error)
 	ListActiveLeaseGrantsByAgent(ctx context.Context, agentID string, now time.Time) ([]*Grant, error)
 	ListLeaseGrants(ctx context.Context, filter LeaseFilter) ([]*Grant, error)
-	CASConsumeOneShotGrant(ctx context.Context, grantID string, now time.Time) (bool, error)
 	CASConsumeGrantUse(ctx context.Context, grantID string, now time.Time) (bool, error)
 	CASRevokeGrant(ctx context.Context, grantID string, revokedAt time.Time) (*Grant, bool, error)
 
