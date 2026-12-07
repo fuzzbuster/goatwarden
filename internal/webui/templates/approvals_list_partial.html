@@ -15,6 +15,7 @@
         <strong>{{if .AgentName}}{{.AgentName}}{{else}}{{.AgentID}}{{end}}</strong>
         <span class="badge {{.StatusClass}}" style="margin-left:0.5rem;">{{.Status}}</span>
         <span class="badge badge-neutral" style="margin-left:0.35rem;">{{.Mode}}</span>
+        <span class="badge {{.RiskBadgeClass}}" style="margin-left:0.35rem;">Risk: {{.RiskLabel}}</span>
       </div>
       <div class="muted">
         <span data-expires-at="{{.ExpiresAt.UTC.Format "2006-01-02T15:04:05Z"}}">{{.CountdownText}}</span>
@@ -31,6 +32,12 @@
       </ul>
     </div>
     <pre class="code-block"><code>{{.CommandDisplay}}</code></pre>
+    {{- if .RiskReasons}}
+    <div class="alert {{.RiskAlertClass}}" style="margin:0.6rem 0 0;padding:0.5rem 0.75rem;" role="alert">
+      <strong>Risk ({{.RiskLabel}}):</strong>
+      {{- range $i, $r := .RiskReasons}}{{if $i}}; {{end}}{{$r}}{{end}}
+    </div>
+    {{- end}}
     {{- if .ReasonText}}
     <p class="muted" style="margin:0.6rem 0 0;">Reason: {{.ReasonText}}</p>
     {{- end}}

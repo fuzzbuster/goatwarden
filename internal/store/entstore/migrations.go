@@ -38,6 +38,35 @@ var schemaMigrations = []schemaMigration{
 		Name:    "0003_lease_grants_and_im_messages",
 		Up:      migrateV3LeaseGrantsAndIMMessages,
 	},
+	{
+		Version: 4,
+		Name:    "0004_request_risk_metadata",
+		Up:      migrateV4RequestRiskMetadata,
+	},
+}
+
+func migrateV4RequestRiskMetadata(ctx context.Context, db *sql.DB, _ *ent.Client) error {
+	columns := []struct {
+		table string
+		col   string
+		ddl   string
+	}{
+		{"access_requests", "risk_level", "ALTER TABLE access_requests ADD COLUMN risk_level text NOT NULL DEFAULT 'low'"},
+		{"access_requests", "risk_reasons", "ALTER TABLE access_requests ADD COLUMN risk_reasons text NOT NULL DEFAULT '[]'"},
+	}
+
+	for _, c := range columns {
+		exists, err := columnExists(ctx, db, c.table, c.col)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := db.ExecContext(ctx, c.ddl); err != nil {
+				return fmt.Errorf("add column %s.%s: %w", c.table, c.col, err)
+			}
+		}
+	}
+	return nil
 }
 
 func migrateV3LeaseGrantsAndIMMessages(ctx context.Context, db *sql.DB, _ *ent.Client) error {

@@ -80,6 +80,8 @@ type AccessRequest struct {
 	ApproverID     *string
 	DecisionNote   *string
 	ClientIP       string
+	RiskLevel      string
+	RiskReasons    []string
 	ExpiresAt      time.Time
 	DecidedAt      *time.Time
 	CompletedAt    *time.Time
@@ -150,6 +152,8 @@ type CreateAccessRequestParams struct {
 	Status         AccessRequestStatus
 	ApproverID     *string
 	ClientIP       string
+	RiskLevel      string
+	RiskReasons    []string
 	ExpiresAt      time.Time
 	DecidedAt      *time.Time
 	MatchedGrantID *string

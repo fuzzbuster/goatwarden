@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/goatwarden/goatwarden/internal/policy"
+	"github.com/goatwarden/goatwarden/internal/risk"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/google/uuid"
 )
@@ -124,9 +125,10 @@ func (s *Service) evaluatePolicyDetail(input policy.EvalInput) policy.EvalResult
 		return de.EvaluateDetail(input)
 	}
 	d := s.policy.Evaluate(input)
+	reqRisk, _ := risk.ParseLevel(input.RiskLevel)
 	return policy.EvalResult{
 		Decision:   d,
-		AllowLease: d != policy.DecisionDeny,
+		AllowLease: d != policy.DecisionDeny && reqRisk != risk.LevelHigh,
 	}
 }
 
@@ -142,6 +144,7 @@ func (s *Service) evaluateRequestLeasePolicy(ar *store.AccessRequest) (allowLeas
 		Mode:       string(ar.Mode),
 		Command:    ar.Command,
 		Action:     derefString(ar.Action),
+		RiskLevel:  ar.RiskLevel,
 	})
 	if !res.AllowLease {
 		return false, 0

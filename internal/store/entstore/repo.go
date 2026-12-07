@@ -3,6 +3,7 @@ package entstore
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -150,17 +151,29 @@ func (r *repo) CreateAccessRequest(ctx context.Context, p store.CreateAccessRequ
 		return nil, err
 	}
 	ar := toStoreAccessRequest(row)
+	riskLevel := strings.TrimSpace(p.RiskLevel)
+	if riskLevel == "" {
+		riskLevel = "low"
+	}
+	reasonsJSON, err := json.Marshal(p.RiskReasons)
+	if err != nil {
+		return nil, fmt.Errorf("marshal risk_reasons: %w", err)
+	}
+	var matchedGrantArg any
 	if p.MatchedGrantID != nil && *p.MatchedGrantID != "" {
-		if _, err := r.sqlExec.ExecContext(
-			ctx,
-			`UPDATE access_requests SET matched_grant_id = ? WHERE id = ?`,
-			*p.MatchedGrantID, ar.ID,
-		); err != nil {
-			return nil, fmt.Errorf("set matched_grant_id: %w", err)
-		}
+		matchedGrantArg = *p.MatchedGrantID
 		mg := *p.MatchedGrantID
 		ar.MatchedGrantID = &mg
 	}
+	if _, err := r.sqlExec.ExecContext(
+		ctx,
+		`UPDATE access_requests SET matched_grant_id = ?, risk_level = ?, risk_reasons = ? WHERE id = ?`,
+		matchedGrantArg, riskLevel, string(reasonsJSON), ar.ID,
+	); err != nil {
+		return nil, fmt.Errorf("set access request extras: %w", err)
+	}
+	ar.RiskLevel = riskLevel
+	ar.RiskReasons = append([]string(nil), p.RiskReasons...)
 	return ar, nil
 }
 
@@ -213,12 +226,14 @@ func (r *repo) populateRequestExtras(ctx context.Context, ar *store.AccessReques
 	var (
 		completedRaw sql.NullTime
 		matchedGrant sql.NullString
+		riskLevel    sql.NullString
+		riskReasons  sql.NullString
 	)
 	if err := r.sqlExec.QueryRowContext(
 		ctx,
-		`SELECT completed_at, matched_grant_id FROM access_requests WHERE id = ?`,
+		`SELECT completed_at, matched_grant_id, risk_level, risk_reasons FROM access_requests WHERE id = ?`,
 		ar.ID,
-	).Scan(&completedRaw, &matchedGrant); err != nil {
+	).Scan(&completedRaw, &matchedGrant, &riskLevel, &riskReasons); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -227,6 +242,17 @@ func (r *repo) populateRequestExtras(ctx context.Context, ar *store.AccessReques
 	if completedRaw.Valid {
 		ts := completedRaw.Time.UTC()
 		ar.CompletedAt = &ts
+	}
+	if riskLevel.Valid && riskLevel.String != "" {
+		ar.RiskLevel = riskLevel.String
+	} else {
+		ar.RiskLevel = "low"
+	}
+	if riskReasons.Valid && riskReasons.String != "" && riskReasons.String != "null" {
+		var parsed []string
+		if err := json.Unmarshal([]byte(riskReasons.String), &parsed); err == nil {
+			ar.RiskReasons = parsed
+		}
 	}
 	if matchedGrant.Valid && matchedGrant.String != "" {
 		mg := matchedGrant.String

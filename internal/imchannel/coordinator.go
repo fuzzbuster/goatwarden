@@ -32,6 +32,8 @@ type ApprovalPrompt struct {
 	Action       string
 	Reason       string
 	ClientIP     string
+	RiskLevel    string
+	RiskReasons  []string
 	ApprovalURL  string
 	AllowLease   bool
 	LeasePresets []time.Duration
@@ -226,6 +228,8 @@ func (c *Coordinator) NotifyPending(ctx context.Context, event broker.PendingReq
 		Action:       event.Action,
 		Reason:       event.Reason,
 		ClientIP:     event.ClientIP,
+		RiskLevel:    event.RiskLevel,
+		RiskReasons:  append([]string(nil), event.RiskReasons...),
 		ApprovalURL:  notifier.BuildApprovalURL(c.externalURL, event.RequestID),
 		AllowLease:   event.AllowLease && len(presets) > 0,
 		LeasePresets: presets,

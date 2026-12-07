@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/goatwarden/goatwarden/internal/risk"
 )
 
 const (
@@ -26,6 +27,7 @@ type Rule struct {
 	Effect       Decision
 	AllowLease   *bool
 	MaxLeaseTTL  time.Duration
+	MaxRisk      string
 }
 
 type compiledRule struct {
@@ -38,6 +40,7 @@ type compiledRule struct {
 	effect       Decision
 	allowLease   bool
 	maxLeaseTTL  time.Duration
+	maxRisk      risk.Level
 }
 
 // Engine evaluates ordered Policy Rules top-to-bottom on first match per Secret Reference,
@@ -126,6 +129,15 @@ func compileRule(idx int, r Rule) (compiledRule, error) {
 		allowLease = *r.AllowLease
 	}
 
+	var maxRisk risk.Level
+	if rawRisk := strings.TrimSpace(r.MaxRisk); rawRisk != "" {
+		lvl, err := risk.ParseLevel(rawRisk)
+		if err != nil {
+			return compiledRule{}, fmt.Errorf("%s: %w", label, err)
+		}
+		maxRisk = lvl
+	}
+
 	return compiledRule{
 		name:         strings.TrimSpace(r.Name),
 		agents:       agents,
@@ -136,6 +148,7 @@ func compileRule(idx int, r Rule) (compiledRule, error) {
 		effect:       effect,
 		allowLease:   allowLease,
 		maxLeaseTTL:  r.MaxLeaseTTL,
+		maxRisk:      maxRisk,
 	}, nil
 }
 
@@ -172,12 +185,19 @@ func (e *Engine) EvaluateDetail(input EvalInput) EvalResult {
 		commandStr = strings.Join(input.Command, " ")
 	}
 
+	reqRisk := risk.LevelLow
+	if raw := strings.TrimSpace(input.RiskLevel); raw != "" {
+		if parsed, err := risk.ParseLevel(raw); err == nil {
+			reqRisk = parsed
+		}
+	}
+
 	aggregate := DecisionAutoApprove
-	allowLease := true
+	allowLease := reqRisk != risk.LevelHigh
 	var minMaxLeaseTTL time.Duration
 
 	for _, ref := range input.SecretRefs {
-		res := e.evaluateSingle(input.Agent, ref, mode, commandStr)
+		res := e.evaluateSingle(input.Agent, ref, mode, commandStr, reqRisk)
 		if res.Decision == DecisionDeny {
 			return EvalResult{Decision: DecisionDeny, AllowLease: false}
 		}
@@ -198,7 +218,7 @@ func (e *Engine) EvaluateDetail(input EvalInput) EvalResult {
 	}
 }
 
-func (e *Engine) evaluateSingle(agent AgentContext, secretRef, mode, commandStr string) EvalResult {
+func (e *Engine) evaluateSingle(agent AgentContext, secretRef, mode, commandStr string, reqRisk risk.Level) EvalResult {
 	for i := range e.rules {
 		r := &e.rules[i]
 		if !r.matchesAgent(agent) {
@@ -210,9 +230,25 @@ func (e *Engine) evaluateSingle(agent AgentContext, secretRef, mode, commandStr 
 		if !r.matchesModeAndCommand(mode, commandStr) {
 			continue
 		}
+		eff := r.effect
+		allowLease := r.allowLease
+		if r.maxRisk != "" && reqRisk.Exceeds(r.maxRisk) {
+			switch eff {
+			case DecisionAutoApprove:
+				// Exceeding max_risk on an auto_approve rule escalates to human approval.
+				eff = DecisionRequireApproval
+			case DecisionRequireApproval:
+				// Exceeding max_risk on a require_approval rule blocks outright.
+				eff = DecisionDeny
+				allowLease = false
+			}
+		}
+		if reqRisk == risk.LevelHigh {
+			allowLease = false
+		}
 		return EvalResult{
-			Decision:    r.effect,
-			AllowLease:  r.allowLease,
+			Decision:    eff,
+			AllowLease:  allowLease,
 			MaxLeaseTTL: r.maxLeaseTTL,
 		}
 	}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
+	"github.com/goatwarden/goatwarden/internal/risk"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/google/uuid"
 )
@@ -68,6 +69,8 @@ type AccessRequestView struct {
 	ApproverID         *string       `json:"approver_id,omitempty"`
 	DecisionNote       *string       `json:"decision_note,omitempty"`
 	ClientIP           string        `json:"client_ip"`
+	RiskLevel          string        `json:"risk_level,omitempty"`
+	RiskReasons        []string      `json:"risk_reasons,omitempty"`
 	AllowLease         bool          `json:"allow_lease,omitempty"`
 	MaxLeaseTTLSeconds int           `json:"max_lease_ttl_seconds,omitempty"`
 	ExpiresAt          time.Time     `json:"expires_at"`
@@ -97,6 +100,9 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 	}
 	expiresAt := now.Add(ttl)
 
+	assessment := risk.Analyze(input.Mode, input.Command, input.Action)
+	riskLevelStr := string(assessment.Level)
+
 	evalRes := s.evaluatePolicyDetail(policy.EvalInput{
 		Agent: policy.AgentContext{
 			ID:   ag.ID,
@@ -107,6 +113,7 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		Mode:       input.Mode,
 		Command:    input.Command,
 		Action:     input.Action,
+		RiskLevel:  riskLevelStr,
 	})
 	decision := evalRes.Decision
 	effectiveMaxLeaseTTL := s.leaseMaxTTL
@@ -123,6 +130,14 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 
 	if decision == policy.DecisionDeny {
 		decisionStr := string(policy.DecisionDeny)
+		denyMeta := map[string]any{
+			"agent_id":   ag.ID,
+			"agent_name": ag.Name,
+			"risk_level": riskLevelStr,
+		}
+		if len(assessment.Reasons) > 0 {
+			denyMeta["risk_reasons"] = assessment.Reasons
+		}
 		if _, err := s.store.CreateAuditEvent(ctx, store.CreateAuditEventParams{
 			ID:              uuid.NewString(),
 			EventType:       AuditEventRequestDenied,
@@ -133,11 +148,8 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 			Reason:          reasonPtr,
 			Decision:        &decisionStr,
 			ClientIP:        &clientIP,
-			Metadata: map[string]any{
-				"agent_id":   ag.ID,
-				"agent_name": ag.Name,
-			},
-			CreatedAt: now,
+			Metadata:        denyMeta,
+			CreatedAt:       now,
 		}); err != nil {
 			s.logger.Error("record request.denied audit event failed", "error", err)
 		}
@@ -175,15 +187,17 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 
 		reqID := uuid.NewString()
 		params := store.CreateAccessRequestParams{
-			ID:         reqID,
-			AgentID:    ag.ID,
-			SecretRefs: input.SecretRefs,
-			Mode:       store.AccessRequestMode(input.Mode),
-			Command:    input.Command,
-			Reason:     reasonPtr,
-			ClientIP:   clientIP,
-			ExpiresAt:  expiresAt,
-			CreatedAt:  now,
+			ID:          reqID,
+			AgentID:     ag.ID,
+			SecretRefs:  input.SecretRefs,
+			Mode:        store.AccessRequestMode(input.Mode),
+			Command:     input.Command,
+			Reason:      reasonPtr,
+			ClientIP:    clientIP,
+			RiskLevel:   riskLevelStr,
+			RiskReasons: assessment.Reasons,
+			ExpiresAt:   expiresAt,
+			CreatedAt:   now,
 		}
 		if input.Action != "" {
 			act := input.Action
@@ -214,6 +228,14 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		}
 		createdAR = ar
 
+		createdMeta := map[string]any{
+			"agent_id":   ag.ID,
+			"agent_name": ag.Name,
+			"risk_level": riskLevelStr,
+		}
+		if len(assessment.Reasons) > 0 {
+			createdMeta["risk_reasons"] = assessment.Reasons
+		}
 		if _, err := tx.CreateAuditEvent(ctx, store.CreateAuditEventParams{
 			ID:              uuid.NewString(),
 			EventType:       AuditEventRequestCreated,
@@ -224,11 +246,8 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 			CommandOrAction: &cmdOrAction,
 			Reason:          reasonPtr,
 			ClientIP:        &clientIP,
-			Metadata: map[string]any{
-				"agent_id":   ag.ID,
-				"agent_name": ag.Name,
-			},
-			CreatedAt: now,
+			Metadata:        createdMeta,
+			CreatedAt:       now,
 		}); err != nil {
 			return fmt.Errorf("record request.created audit event: %w", err)
 		}
@@ -321,6 +340,8 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 				Action:      derefString(createdAR.Action),
 				Reason:      derefString(createdAR.Reason),
 				ClientIP:    createdAR.ClientIP,
+				RiskLevel:   riskLevelStr,
+				RiskReasons: append([]string(nil), assessment.Reasons...),
 				AllowLease:  evalRes.AllowLease,
 				MaxLeaseTTL: effectiveMaxLeaseTTL,
 				ExpiresAt:   createdAR.ExpiresAt,
@@ -678,6 +699,8 @@ func toAccessRequestView(ar *store.AccessRequest, ag *store.Agent, g *store.Gran
 		ApproverID:   ar.ApproverID,
 		DecisionNote: ar.DecisionNote,
 		ClientIP:     ar.ClientIP,
+		RiskLevel:    ar.RiskLevel,
+		RiskReasons:  append([]string(nil), ar.RiskReasons...),
 		ExpiresAt:    ar.ExpiresAt,
 		DecidedAt:    ar.DecidedAt,
 		CreatedAt:    ar.CreatedAt,

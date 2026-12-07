@@ -33,6 +33,7 @@ type EvalInput struct {
 	Mode       string
 	Command    []string
 	Action     string
+	RiskLevel  string
 }
 
 // Evaluator evaluates an Access Request against configured Policy Rules.

@@ -21,6 +21,9 @@ type approvalItemVM struct {
 	DecisionNoteTxt string
 	CountdownText   string
 	StatusClass     string
+	RiskLabel       string
+	RiskBadgeClass  string
+	RiskAlertClass  string
 }
 
 type approvalsPageData struct {
@@ -254,6 +257,7 @@ func (u *UI) handleDecision(c echo.Context, approve bool) error {
 }
 
 func toApprovalItemVM(v broker.AccessRequestView, now time.Time) approvalItemVM {
+	riskLabel, riskBadge, riskAlert := riskDisplay(v.RiskLevel)
 	return approvalItemVM{
 		AccessRequestView: v,
 		CommandDisplay:    formatCommandOrActionDisplay(v),
@@ -262,6 +266,20 @@ func toApprovalItemVM(v broker.AccessRequestView, now time.Time) approvalItemVM 
 		DecisionNoteTxt:   derefString(v.DecisionNote),
 		CountdownText:     formatExpiryCountdown(v.Status, v.ExpiresAt, now),
 		StatusClass:       statusBadgeClass(v.Status),
+		RiskLabel:         riskLabel,
+		RiskBadgeClass:    riskBadge,
+		RiskAlertClass:    riskAlert,
+	}
+}
+
+func riskDisplay(level string) (label, badgeClass, alertClass string) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "high":
+		return "HIGH", "badge-denied", "alert-error"
+	case "medium":
+		return "MEDIUM", "badge-pending", "alert-warn"
+	default:
+		return "LOW", "badge-neutral", "alert-warn"
 	}
 }
 

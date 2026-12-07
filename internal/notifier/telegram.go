@@ -145,6 +145,14 @@ func (t *TelegramNotifier) sendToChat(ctx context.Context, chatID, text string) 
 func formatTelegramHTML(req PendingRequest) string {
 	var b strings.Builder
 	b.WriteString("<b>Goatwarden Approval Required</b>\n")
+	if riskLvl := strings.ToLower(strings.TrimSpace(req.RiskLevel)); riskLvl == "high" {
+		b.WriteString("<b>Risk:</b> ⚠️ HIGH RISK\n")
+	} else if riskLvl == "medium" {
+		b.WriteString("<b>Risk:</b> ⚡ MEDIUM RISK\n")
+	}
+	if len(req.RiskReasons) > 0 {
+		fmt.Fprintf(&b, "<b>Risk Signals:</b> %s\n", html.EscapeString(strings.Join(req.RiskReasons, "; ")))
+	}
 	fmt.Fprintf(&b, "<b>Agent:</b> %s\n", html.EscapeString(req.AgentName))
 	fmt.Fprintf(&b, "<b>Secrets:</b> <code>%s</code>\n", html.EscapeString(strings.Join(req.SecretRefs, ", ")))
 

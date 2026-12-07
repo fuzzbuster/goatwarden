@@ -99,6 +99,8 @@ func (d *Dispatcher) NotifyPending(ctx context.Context, event broker.PendingRequ
 		Action:      event.Action,
 		Reason:      event.Reason,
 		ClientIP:    event.ClientIP,
+		RiskLevel:   event.RiskLevel,
+		RiskReasons: append([]string(nil), event.RiskReasons...),
 		ApprovalURL: BuildApprovalURL(d.externalURL, event.RequestID),
 		ExpiresAt:   event.ExpiresAt,
 		CreatedAt:   event.CreatedAt,

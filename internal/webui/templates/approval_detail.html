@@ -28,6 +28,10 @@
       <dd><span class="badge badge-neutral">{{.Request.Mode}}</span></dd>
     </div>
     <div class="dl-item">
+      <dt>Risk Level</dt>
+      <dd><span class="badge {{.Request.RiskBadgeClass}}">{{.Request.RiskLabel}}</span></dd>
+    </div>
+    <div class="dl-item">
       <dt>Client IP</dt>
       <dd class="mono">{{.Request.ClientIP}}</dd>
     </div>
@@ -36,6 +40,17 @@
       <dd>{{.Request.CreatedAt.UTC.Format "2006-01-02 15:04:05 UTC"}}</dd>
     </div>
   </dl>
+
+  {{- if .Request.RiskReasons}}
+  <div class="alert {{.Request.RiskAlertClass}}" role="alert">
+    <strong>Risk Signals ({{.Request.RiskLabel}}):</strong>
+    <ul style="margin:0.35rem 0 0 1.25rem;padding:0;">
+      {{- range .Request.RiskReasons}}
+      <li>{{.}}</li>
+      {{- end}}
+    </ul>
+  </div>
+  {{- end}}
 
   <div class="form-group">
     <label>Requested Secret References</label>

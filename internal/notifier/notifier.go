@@ -26,6 +26,8 @@ type PendingRequest struct {
 	Action      string    `json:"action,omitempty"`
 	Reason      string    `json:"reason,omitempty"`
 	ClientIP    string    `json:"client_ip,omitempty"`
+	RiskLevel   string    `json:"risk_level,omitempty"`
+	RiskReasons []string  `json:"risk_reasons,omitempty"`
 	ApprovalURL string    `json:"approval_url"`
 	ExpiresAt   time.Time `json:"expires_at"`
 	CreatedAt   time.Time `json:"created_at"`

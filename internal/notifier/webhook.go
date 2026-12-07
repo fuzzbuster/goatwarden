@@ -61,6 +61,8 @@ type webhookPayload struct {
 	Action      string   `json:"action,omitempty"`
 	Reason      string   `json:"reason,omitempty"`
 	ClientIP    string   `json:"client_ip,omitempty"`
+	RiskLevel   string   `json:"risk_level,omitempty"`
+	RiskReasons []string `json:"risk_reasons,omitempty"`
 	ApprovalURL string   `json:"approval_url"`
 	ExpiresAt   string   `json:"expires_at"`
 	CreatedAt   string   `json:"created_at"`
@@ -149,6 +151,8 @@ func (w *WebhookNotifier) Notify(ctx context.Context, req PendingRequest) error 
 		Action:      req.Action,
 		Reason:      req.Reason,
 		ClientIP:    req.ClientIP,
+		RiskLevel:   req.RiskLevel,
+		RiskReasons: req.RiskReasons,
 		ApprovalURL: req.ApprovalURL,
 		ExpiresAt:   req.ExpiresAt.UTC().Format(time.RFC3339),
 		CreatedAt:   req.CreatedAt.UTC().Format(time.RFC3339),

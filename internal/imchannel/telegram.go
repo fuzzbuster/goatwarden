@@ -509,7 +509,13 @@ func buildTelegramKeyboard(prompt ApprovalPrompt) *tgInlineKeyboardMarkup {
 
 func formatTelegramPromptHTML(prompt ApprovalPrompt) string {
 	var b strings.Builder
-	b.WriteString("<b>Goatwarden Approval Required</b>\n")
+	if prompt.RiskLevel == "high" {
+		b.WriteString("<b>⚠️ HIGH RISK — Goatwarden Approval Required</b>\n")
+	} else if prompt.RiskLevel == "medium" {
+		b.WriteString("<b>⚡ MEDIUM RISK — Goatwarden Approval Required</b>\n")
+	} else {
+		b.WriteString("<b>Goatwarden Approval Required</b>\n")
+	}
 	fmt.Fprintf(&b, "<b>Agent:</b> %s\n", html.EscapeString(prompt.AgentName))
 	fmt.Fprintf(&b, "<b>Secrets:</b> <code>%s</code>\n", html.EscapeString(strings.Join(prompt.SecretRefs, ", ")))
 	label := "Action"
@@ -517,6 +523,9 @@ func formatTelegramPromptHTML(prompt ApprovalPrompt) string {
 		label = "Command"
 	}
 	fmt.Fprintf(&b, "<b>%s:</b> <code>%s</code>\n", label, html.EscapeString(formatCommandOrActionPrompt(prompt.Mode, prompt.Command, prompt.Action)))
+	if len(prompt.RiskReasons) > 0 {
+		fmt.Fprintf(&b, "<b>Risk Signals:</b> %s\n", html.EscapeString(strings.Join(prompt.RiskReasons, "; ")))
+	}
 	if reason := strings.TrimSpace(prompt.Reason); reason != "" {
 		fmt.Fprintf(&b, "<b>Reason:</b> %s\n", html.EscapeString(reason))
 	}

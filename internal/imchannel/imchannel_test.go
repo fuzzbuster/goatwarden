@@ -644,4 +644,24 @@ func TestStandardWebhookChannelFullBidirectionalLifecycleChallengeAndReplayDedup
 		approvedEv.payload["original_webhook_id"] != origMsgID {
 		t.Fatalf("unexpected terminal webhook payload: %+v (want original_webhook_id=%q)", approvedEv.payload, origMsgID)
 	}
+
+	// 6. High-risk command emits risk_level=high, non-empty risk_reasons, and allow_lease=false.
+	_, err = svc.CreateRequest(ctx, ag, broker.CreateRequestInput{
+		SecretRefs: []string{"prod/KEY"},
+		Mode:       "cli",
+		Command:    []string{"sh", "-c", "env"},
+	})
+	if err != nil {
+		t.Fatalf("CreateRequest high-risk: %v", err)
+	}
+	var highEv receivedEvent
+	select {
+	case highEv = <-evCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for high-risk pending webhook")
+	}
+	reasons, _ := highEv.payload["risk_reasons"].([]any)
+	if highEv.payload["risk_level"] != "high" || len(reasons) == 0 || highEv.payload["allow_lease"] != false {
+		t.Fatalf("expected high-risk payload with risk_reasons and allow_lease=false, got %+v", highEv.payload)
+	}
 }

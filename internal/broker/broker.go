@@ -80,6 +80,8 @@ type PendingRequestEvent struct {
 	Action      string
 	Reason      string
 	ClientIP    string
+	RiskLevel   string
+	RiskReasons []string
 	AllowLease  bool
 	MaxLeaseTTL time.Duration
 	ExpiresAt   time.Time

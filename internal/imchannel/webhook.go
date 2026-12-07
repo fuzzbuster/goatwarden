@@ -189,6 +189,8 @@ type standardWebhookPendingPayload struct {
 	Action       string   `json:"action,omitempty"`
 	Reason       string   `json:"reason,omitempty"`
 	ClientIP     string   `json:"client_ip,omitempty"`
+	RiskLevel    string   `json:"risk_level,omitempty"`
+	RiskReasons  []string `json:"risk_reasons,omitempty"`
 	AllowLease   bool     `json:"allow_lease"`
 	LeasePresets []string `json:"lease_presets,omitempty"`
 	ApprovalURL  string   `json:"approval_url"`
@@ -245,6 +247,8 @@ func (w *StandardWebhookChannel) SendApproval(ctx context.Context, prompt Approv
 		Action:       prompt.Action,
 		Reason:       prompt.Reason,
 		ClientIP:     prompt.ClientIP,
+		RiskLevel:    prompt.RiskLevel,
+		RiskReasons:  prompt.RiskReasons,
 		AllowLease:   prompt.AllowLease,
 		LeasePresets: presetStrs,
 		ApprovalURL:  prompt.ApprovalURL,

@@ -317,6 +317,12 @@ func buildFeishuInteractiveCard(prompt ApprovalPrompt) map[string]any {
 		label = "Command"
 	}
 	fmt.Fprintf(&md, "**%s:** `%s`\n", label, formatCommandOrActionPrompt(prompt.Mode, prompt.Command, prompt.Action))
+	if prompt.RiskLevel != "" {
+		fmt.Fprintf(&md, "**Risk:** %s\n", strings.ToUpper(prompt.RiskLevel))
+	}
+	if len(prompt.RiskReasons) > 0 {
+		fmt.Fprintf(&md, "**Risk Signals:** %s\n", strings.Join(prompt.RiskReasons, "; "))
+	}
 	if reason := strings.TrimSpace(prompt.Reason); reason != "" {
 		fmt.Fprintf(&md, "**Reason:** %s\n", reason)
 	}
@@ -367,16 +373,22 @@ func buildFeishuInteractiveCard(prompt ApprovalPrompt) map[string]any {
 		})
 	}
 
+	headerTemplate := "orange"
+	headerTitle := "Goatwarden Approval Required"
+	if prompt.RiskLevel == "high" {
+		headerTemplate = "red"
+		headerTitle = "⚠️ HIGH RISK — Goatwarden Approval Required"
+	}
 	return map[string]any{
 		"config": map[string]any{
 			"wide_screen_mode": true,
 			"update_multi":     true,
 		},
 		"header": map[string]any{
-			"template": "orange",
+			"template": headerTemplate,
 			"title": map[string]any{
 				"tag":     "plain_text",
-				"content": "Goatwarden Approval Required",
+				"content": headerTitle,
 			},
 		},
 		"elements": []any{

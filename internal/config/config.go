@@ -105,6 +105,7 @@ type PolicyRuleConfig struct {
 	Effect       string        `yaml:"effect"`
 	AllowLease   *bool         `yaml:"allow_lease"`
 	MaxLeaseTTL  time.Duration `yaml:"max_lease_ttl"`
+	MaxRisk      string        `yaml:"max_risk"`
 }
 
 // NotifiersConfig configures outbound Notifier channels and interactive IM approval channels.
@@ -373,6 +374,7 @@ func (p PolicyConfig) BuildEngine() (*policy.Engine, error) {
 			Effect:       policy.Decision(r.Effect),
 			AllowLease:   r.AllowLease,
 			MaxLeaseTTL:  r.MaxLeaseTTL,
+			MaxRisk:      r.MaxRisk,
 		})
 	}
 	return policy.NewEngine(rules)

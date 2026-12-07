@@ -170,6 +170,21 @@ func computeFeishuSignature(unixSeconds int64, secret string) string {
 
 func buildFeishuCard(req PendingRequest) feishuCard {
 	var md strings.Builder
+	headerTemplate := "orange"
+	headerTitle := "Goatwarden Approval Required"
+	switch strings.ToLower(strings.TrimSpace(req.RiskLevel)) {
+	case "high":
+		headerTemplate = "red"
+		headerTitle = "⚠️ HIGH RISK — Goatwarden Approval Required"
+		md.WriteString("**Risk:** HIGH\n")
+	case "medium":
+		md.WriteString("**Risk:** MEDIUM\n")
+	case "low":
+		md.WriteString("**Risk:** LOW\n")
+	}
+	if len(req.RiskReasons) > 0 {
+		fmt.Fprintf(&md, "**Risk Signals:** %s\n", strings.Join(req.RiskReasons, "; "))
+	}
 	fmt.Fprintf(&md, "**Agent:** %s\n", req.AgentName)
 	fmt.Fprintf(&md, "**Secrets:** `%s`\n", strings.Join(req.SecretRefs, ", "))
 
@@ -189,10 +204,10 @@ func buildFeishuCard(req PendingRequest) feishuCard {
 	return feishuCard{
 		Config: feishuCardConfig{WideScreenMode: true},
 		Header: feishuCardHeader{
-			Template: "orange",
+			Template: headerTemplate,
 			Title: feishuPlainText{
 				Tag:     "plain_text",
-				Content: "Goatwarden Approval Required",
+				Content: headerTitle,
 			},
 		},
 		Elements: []any{
