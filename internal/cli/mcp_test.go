@@ -1,0 +1,299 @@
+package cli_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/goatwarden/goatwarden/internal/broker"
+	"github.com/goatwarden/goatwarden/internal/cli"
+)
+
+type mcpRPCResp struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type mcpToolResp struct {
+	Content []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	StructuredContent map[string]any `json:"structuredContent"`
+	IsError           bool           `json:"isError"`
+}
+
+func TestCLIMCPServerStdioProtocolToolsScrubbingAndStructuredErrors(t *testing.T) {
+	env := newCLITestEnv(t, testBrokerOpts{})
+	t.Setenv("GOATWARDEN_URL", env.server.URL)
+	t.Setenv("GOATWARDEN_TOKEN", env.agentKey)
+	t.Setenv("GOATWARDEN_APPROVER_TOKEN", env.approverToken)
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var errBuf bytes.Buffer
+
+	ctx, cancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() {
+		root := cli.NewRootCmd()
+		root.SetIn(inR)
+		root.SetOut(outW)
+		root.SetErr(&errBuf)
+		root.SetArgs([]string{"mcp"})
+		err := root.ExecuteContext(ctx)
+		_ = outW.Close()
+		srvDone <- err
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = inW.Close()
+		_ = outR.Close()
+		<-srvDone
+	})
+
+	scanner := bufio.NewScanner(outR)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	sendRaw := func(line string) {
+		t.Helper()
+		if _, err := io.WriteString(inW, line+"\n"); err != nil {
+			t.Fatalf("write mcp stdin: %v", err)
+		}
+	}
+	readResp := func() mcpRPCResp {
+		t.Helper()
+		if !scanner.Scan() {
+			t.Fatalf("unexpected EOF reading mcp stdout (err=%v, stderr=%q)", scanner.Err(), errBuf.String())
+		}
+		var r mcpRPCResp
+		if err := json.Unmarshal(scanner.Bytes(), &r); err != nil {
+			t.Fatalf("unmarshal mcp response %q: %v", scanner.Text(), err)
+		}
+		return r
+	}
+	callRPC := func(id int, method string, params any) mcpRPCResp {
+		t.Helper()
+		req := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  method,
+		}
+		if params != nil {
+			req["params"] = params
+		}
+		raw, _ := json.Marshal(req)
+		sendRaw(string(raw))
+		return readResp()
+	}
+	callTool := func(id int, name string, args map[string]any) (mcpToolResp, string) {
+		t.Helper()
+		rpc := callRPC(id, "tools/call", map[string]any{
+			"name":      name,
+			"arguments": args,
+		})
+		if rpc.Error != nil {
+			t.Fatalf("unexpected JSON-RPC error calling tool %s: %+v", name, rpc.Error)
+		}
+		var tr mcpToolResp
+		if err := json.Unmarshal(rpc.Result, &tr); err != nil {
+			t.Fatalf("unmarshal tool result %s: %v", string(rpc.Result), err)
+		}
+		return tr, string(rpc.Result)
+	}
+
+	// 1. Handshake: initialize + notifications/initialized + ping + tools/list.
+	initResp := callRPC(1, "initialize", map[string]any{
+		"protocolVersion": "2025-03-26",
+		"clientInfo":      map[string]any{"name": "test-agent", "version": "1.0"},
+	})
+	if initResp.Error != nil || !strings.Contains(string(initResp.Result), `"goatwarden"`) {
+		t.Fatalf("unexpected initialize response: %+v (%s)", initResp.Error, string(initResp.Result))
+	}
+	sendRaw(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+
+	pingResp := callRPC(2, "ping", nil)
+	if pingResp.Error != nil {
+		t.Fatalf("ping failed: %+v", pingResp.Error)
+	}
+
+	toolsResp := callRPC(3, "tools/list", nil)
+	if toolsResp.Error != nil {
+		t.Fatalf("tools/list failed: %+v", toolsResp.Error)
+	}
+	for _, toolName := range []string{"goatwarden_list_secrets", "goatwarden_list_leases", "goatwarden_check_request", "goatwarden_run_command"} {
+		if !strings.Contains(string(toolsResp.Result), toolName) {
+			t.Fatalf("tools/list missing %q: %s", toolName, string(toolsResp.Result))
+		}
+	}
+
+	// Unknown method returns JSON-RPC -32601; invalid JSON returns -32700.
+	unknownResp := callRPC(4, "nonexistent/method", nil)
+	if unknownResp.Error == nil || unknownResp.Error.Code != -32601 {
+		t.Fatalf("expected -32601 for unknown method, got %+v", unknownResp.Error)
+	}
+	sendRaw(`{not valid json`)
+	parseErrResp := readResp()
+	if parseErrResp.Error == nil || parseErrResp.Error.Code != -32700 {
+		t.Fatalf("expected -32700 parse error, got %+v", parseErrResp.Error)
+	}
+
+	// 2. goatwarden_list_secrets (with namespace filter, zero secret values leaked).
+	listRes, rawList := callTool(5, "goatwarden_list_secrets", map[string]any{"namespace": "prod"})
+	if listRes.IsError {
+		t.Fatalf("goatwarden_list_secrets returned error: %s", rawList)
+	}
+	if !strings.Contains(rawList, "prod/STRIPE_API_KEY") || strings.Contains(rawList, "dev/REDIS_URL") {
+		t.Fatalf("unexpected filtered secrets response: %s", rawList)
+	}
+	if strings.Contains(rawList, "sk_live_super_secret_stripe_key") {
+		t.Fatalf("secret value leaked in list_secrets: %s", rawList)
+	}
+
+	// 3. goatwarden_run_command on auto_approve secret scrubs raw, URL-encoded, and Base64 variants.
+	devSecret := "redis://dev-secret-value-999"
+	runAutoRes, rawAuto := callTool(6, "goatwarden_run_command", map[string]any{
+		"secrets": []string{"COMPLEX_SECRET=dev/REDIS_URL"},
+		"command": helperCommand("leak-variants", "0"),
+		"reason":  "verify mcp scrubbing",
+	})
+	if runAutoRes.IsError {
+		t.Fatalf("auto_approve mcp run failed: %s", rawAuto)
+	}
+	if runAutoRes.StructuredContent["approval_source"] != "auto_approve" || runAutoRes.StructuredContent["exit_code"] != float64(0) {
+		t.Fatalf("unexpected auto_approve structured content: %+v", runAutoRes.StructuredContent)
+	}
+	for _, forbidden := range []string{
+		devSecret,
+		url.QueryEscape(devSecret),
+		base64.StdEncoding.EncodeToString([]byte(devSecret)),
+		base64.RawStdEncoding.EncodeToString([]byte(devSecret)),
+	} {
+		if strings.Contains(rawAuto, forbidden) {
+			t.Fatalf("secret variant %q leaked in MCP response: %s", forbidden, rawAuto)
+		}
+	}
+	if !strings.Contains(rawAuto, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] marker in scrubbed MCP output: %s", rawAuto)
+	}
+
+	// 4. goatwarden_run_command on require_approval secret -> human approves with 15m Lease over CLI ->
+	//    MCP wakes via SSE, executes, exposes lease in goatwarden_list_leases, and auto-reuses it!
+	type asyncTool struct {
+		res mcpToolResp
+		raw string
+	}
+	pendingDone := make(chan asyncTool, 1)
+	go func() {
+		res, raw := callTool(7, "goatwarden_run_command", map[string]any{
+			"secrets": []string{"prod/STRIPE_API_KEY"},
+			"command": helperCommand("dump-env-sha256", "STRIPE_API_KEY"),
+			"reason":  "mcp lease flow",
+		})
+		pendingDone <- asyncTool{res: res, raw: raw}
+	}()
+
+	pending := env.waitForPendingApproval(3 * time.Second)
+	if _, _, err := runCLI(context.Background(), "approve", "allow", pending.ID, "--lease", "15m", "--max-uses", "3"); err != nil {
+		t.Fatalf("CLI approve allow --lease failed: %v", err)
+	}
+
+	approvedTool := <-pendingDone
+	if approvedTool.res.IsError || approvedTool.res.StructuredContent["approval_source"] != "lease" {
+		t.Fatalf("expected lease-approved MCP run, got: %s", approvedTool.raw)
+	}
+	if !strings.Contains(approvedTool.raw, sha256Hex("sk_live_super_secret_stripe_key")) {
+		t.Fatalf("MCP run stdout missing injected secret sha256: %s", approvedTool.raw)
+	}
+	if strings.Contains(approvedTool.raw, "sk_live_super_secret_stripe_key") {
+		t.Fatalf("MCP run leaked raw secret: %s", approvedTool.raw)
+	}
+
+	// Inspect active leases via goatwarden_list_leases.
+	leasesRes, rawLeases := callTool(8, "goatwarden_list_leases", map[string]any{})
+	if leasesRes.IsError || leasesRes.StructuredContent["count"] != float64(1) {
+		t.Fatalf("expected 1 active agent lease, got: %s", rawLeases)
+	}
+
+	// Second MCP run automatically reuses the active Lease without blocking!
+	reuseRes, rawReuse := callTool(9, "goatwarden_run_command", map[string]any{
+		"secrets": []string{"prod/STRIPE_API_KEY"},
+		"command": helperCommand("dump-env-sha256", "STRIPE_API_KEY"),
+		"reason":  "mcp lease reuse",
+	})
+	if reuseRes.IsError || reuseRes.StructuredContent["approval_source"] != "lease" {
+		t.Fatalf("expected instant lease reuse on second MCP run, got: %s", rawReuse)
+	}
+
+	// Check request status via goatwarden_check_request.
+	reqID, _ := reuseRes.StructuredContent["request_id"].(string)
+	checkRes, rawCheck := callTool(10, "goatwarden_check_request", map[string]any{"request_id": reqID})
+	if checkRes.IsError || checkRes.StructuredContent["id"] != reqID {
+		t.Fatalf("unexpected check_request response: %s", rawCheck)
+	}
+
+	// 5. Structured error: policy denial.
+	deniedPolicyRes, rawPolicyDeny := callTool(11, "goatwarden_run_command", map[string]any{
+		"secrets": []string{"restricted/ROOT_KEY"},
+		"command": helperCommand("dump-env-sha256", "ROOT_KEY"),
+	})
+	if !deniedPolicyRes.IsError || deniedPolicyRes.StructuredContent["error_code"] != "policy_denied" || deniedPolicyRes.StructuredContent["guidance"] == "" {
+		t.Fatalf("expected structured policy_denied error with guidance, got: %s", rawPolicyDeny)
+	}
+
+	// 6. Structured error: high-risk command denied by Approver returns risk_level=high, risk_reasons, decision_note, guidance.
+	highDenyDone := make(chan asyncTool, 1)
+	go func() {
+		res, raw := callTool(12, "goatwarden_run_command", map[string]any{
+			"secrets": []string{"prod/STRIPE_API_KEY"},
+			"command": []string{"sh", "-c", "printenv"},
+			"reason":  "debug",
+		})
+		highDenyDone <- asyncTool{res: res, raw: raw}
+	}()
+
+	var highPending broker.AccessRequestView
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		items, _ := env.broker.ListApprovals(context.Background(), "pending")
+		if len(items) > 0 {
+			highPending = items[0]
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if highPending.ID == "" {
+		t.Fatalf("timed out waiting for high-risk MCP pending request")
+	}
+	env.decideApproval(highPending.ID, "deny", "no shell env dump")
+
+	highDeny := <-highDenyDone
+	if !highDeny.res.IsError ||
+		highDeny.res.StructuredContent["error_code"] != "approver_denied" ||
+		highDeny.res.StructuredContent["risk_level"] != "high" ||
+		highDeny.res.StructuredContent["decision_note"] != "no shell env dump" {
+		t.Fatalf("expected structured approver_denied with high risk details, got: %s", highDeny.raw)
+	}
+
+	// 7. Structured error: approval timeout.
+	timeoutRes, rawTimeout := callTool(13, "goatwarden_run_command", map[string]any{
+		"secrets":         []string{"prod/MAIN_DB_PASS"},
+		"command":         helperCommand("dump-env-sha256", "MAIN_DB_PASS"),
+		"timeout_seconds": 1,
+	})
+	if !timeoutRes.IsError || (timeoutRes.StructuredContent["error_code"] != "approval_timeout" && timeoutRes.StructuredContent["error_code"] != "request_expired") {
+		t.Fatalf("expected structured timeout/expired error, got: %s", rawTimeout)
+	}
+}

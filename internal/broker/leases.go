@@ -68,6 +68,28 @@ func (s *Service) ListLeases(ctx context.Context, agentFilter string, activeOnly
 	return out, nil
 }
 
+// ListAgentLeases returns only the currently active Lease Grants owned by the
+// authenticated Agent (strictly isolated to ag.ID, non-secret metadata only).
+func (s *Service) ListAgentLeases(ctx context.Context, ag *store.Agent) ([]LeaseView, error) {
+	if ag == nil {
+		return nil, ErrUnauthorized
+	}
+	now := s.clock.Now().UTC()
+	grants, err := s.store.ListActiveLeaseGrantsByAgent(ctx, ag.ID, now)
+	if err != nil {
+		return nil, fmt.Errorf("list active leases for agent %s: %w", ag.ID, err)
+	}
+	out := make([]LeaseView, 0, len(grants))
+	for _, g := range grants {
+		v := toLeaseView(g, now)
+		if v.AgentName == "" {
+			v.AgentName = ag.Name
+		}
+		out = append(out, v)
+	}
+	return out, nil
+}
+
 // RevokeLease immediately revokes a Grant (typically an active Lease) so no further
 // requests can match or redeem against it, and records a grant.revoked Audit Event.
 func (s *Service) RevokeLease(ctx context.Context, grantID, approverID, clientIP string) (*LeaseView, error) {

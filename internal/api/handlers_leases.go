@@ -29,6 +29,16 @@ func (s *Server) handleListLeases(c echo.Context) error {
 	return c.JSON(http.StatusOK, listLeasesResponse{Leases: leases})
 }
 
+func (s *Server) handleListAgentLeases(c echo.Context) error {
+	ag := agentFromContext(c)
+	leases, err := s.svc.ListAgentLeases(c.Request().Context(), ag)
+	if err != nil {
+		s.logger.Error("list agent leases failed", "agent_id", ag.ID, "error", err)
+		return writeError(c, http.StatusInternalServerError, "internal_error", "failed to list active leases")
+	}
+	return c.JSON(http.StatusOK, listLeasesResponse{Leases: leases})
+}
+
 func (s *Server) handleRevokeLease(c echo.Context) error {
 	leaseID := c.Param("id")
 	view, err := s.svc.RevokeLease(c.Request().Context(), leaseID, approverIDFromContext(c), c.RealIP())

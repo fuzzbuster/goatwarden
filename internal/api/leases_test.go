@@ -268,3 +268,61 @@ policy:
 		t.Fatalf("expected 1 grant.revoked audit event, got %d", got)
 	}
 }
+
+func TestAgentLeasesEndpointStrictlyIsolatedPerAgent(t *testing.T) {
+	const leasePolicy = `
+policy:
+  rules:
+    - name: "prod-approval"
+      secret_refs: ["prod/*"]
+      effect: "require_approval"
+`
+	h, _ := newLeaseHarness(t, leasePolicy)
+	_, keyA := h.createAgent("agent-a", "ops")
+	_, keyB := h.createAgent("agent-b", "ops")
+
+	// Issue an active Lease for agent-a.
+	resp, body := h.doJSON(http.MethodPost, "/v1/requests", keyA, map[string]any{
+		"secret_refs": []string{"prod/DB_PASS"},
+		"mode":        "cli",
+		"command":     []string{"psql", "-c", "SELECT 1"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create req A: %d %s", resp.StatusCode, string(body))
+	}
+	var reqA broker.AccessRequestView
+	_ = json.Unmarshal(body, &reqA)
+	resp, body = h.doJSON(http.MethodPost, "/v1/approvals/"+reqA.ID+"/approve", testApproverToken, map[string]any{
+		"grant_mode": "lease",
+		"lease_ttl":  "15m",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve req A lease: %d %s", resp.StatusCode, string(body))
+	}
+
+	// Agent A sees its own active Lease.
+	resp, body = h.doJSON(http.MethodGet, "/v1/agent/leases", keyA, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/agent/leases A: %d %s", resp.StatusCode, string(body))
+	}
+	var listA struct {
+		Leases []broker.LeaseView `json:"leases"`
+	}
+	_ = json.Unmarshal(body, &listA)
+	if len(listA.Leases) != 1 || listA.Leases[0].AgentName != "agent-a" {
+		t.Fatalf("expected 1 lease for agent-a, got %+v", listA.Leases)
+	}
+
+	// Agent B must see zero leases (strict cross-agent isolation).
+	resp, body = h.doJSON(http.MethodGet, "/v1/agent/leases", keyB, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/agent/leases B: %d %s", resp.StatusCode, string(body))
+	}
+	var listB struct {
+		Leases []broker.LeaseView `json:"leases"`
+	}
+	_ = json.Unmarshal(body, &listB)
+	if len(listB.Leases) != 0 {
+		t.Fatalf("expected 0 leases for agent-b, got %+v", listB.Leases)
+	}
+}

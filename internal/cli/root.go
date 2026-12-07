@@ -18,5 +18,6 @@ func NewRootCmd() *cobra.Command {
 	root.AddCommand(newRunCmd())
 	root.AddCommand(newApproveCmd())
 	root.AddCommand(newAdminCmd())
+	root.AddCommand(newMCPCmd())
 	return root
 }

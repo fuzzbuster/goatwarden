@@ -4,7 +4,7 @@
 
 **Blocked by:** 05
 
-**Status:** needs-triage
+**Status:** resolved
 
-- [ ] Implement `goatwarden mcp` over stdio exposing read-only secret discovery, lease inspection, and controlled execution tools backed by the existing CLI runner & output scrubber.
-- [ ] Return structured, actionable error payloads (policy denial, risk warnings, timeout) without ever leaking secret values into tool responses.
+- [x] Implement `goatwarden mcp` over stdio exposing read-only secret discovery, lease inspection, and controlled execution tools backed by the existing CLI runner & output scrubber.
+- [x] Return structured, actionable error payloads (policy denial, risk warnings, timeout) without ever leaking secret values into tool responses.

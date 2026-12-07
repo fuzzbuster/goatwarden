@@ -523,6 +523,27 @@ func (a *brokerAPI) DenyRequest(ctx context.Context, requestID string, note stri
 	return &okResp, nil
 }
 
+func (a *brokerAPI) ListAgentLeases(ctx context.Context) ([]leaseResponse, error) {
+	var okResp listLeasesPayload
+	var errResp brokerAPIError
+
+	resp, err := a.http.R().
+		SetContext(ctx).
+		SetResult(&okResp).
+		SetError(&errResp).
+		Get("/v1/agent/leases")
+	if err != nil {
+		return nil, fmt.Errorf("list active agent leases from broker: %w", err)
+	}
+	if resp.StatusCode() != http.StatusOK {
+		return nil, errors.New(errResp.format(resp.StatusCode()))
+	}
+	if okResp.Leases == nil {
+		return []leaseResponse{}, nil
+	}
+	return okResp.Leases, nil
+}
+
 func (a *brokerAPI) ListLeases(ctx context.Context, agentFilter string, activeOnly bool) ([]leaseResponse, error) {
 	var okResp listLeasesPayload
 	var errResp brokerAPIError

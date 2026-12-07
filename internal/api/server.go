@@ -93,6 +93,7 @@ func (s *Server) registerRoutes() {
 
 	agentAPI := s.echo.Group("/v1", s.requireAgent)
 	agentAPI.GET("/secrets", s.handleListSecrets)
+	agentAPI.GET("/agent/leases", s.handleListAgentLeases)
 	agentAPI.POST("/requests", s.handleCreateRequest)
 	agentAPI.GET("/requests/:id", s.handleGetRequest)
 	agentAPI.GET("/requests/:id/events", s.handleRequestEventsSSE)

@@ -1,6 +1,6 @@
 # Goatwarden v2 — Backend Layering, Hardening, Leases, Interactive Approvals & Agent-Native CLI
 
-Status: in-progress
+Status: completed
 
 ## Goals
 
