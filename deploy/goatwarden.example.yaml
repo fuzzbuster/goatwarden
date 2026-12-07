@@ -16,6 +16,17 @@ server:
   request_max_ttl: 30m
   # Short redemption lifetime of an issued one_shot Grant after approval.
   grant_ttl: 60s
+  # Default & maximum lifetime and redemption count for reusable Lease Grants.
+  lease_default_ttl: 15m
+  lease_max_ttl: 4h
+  lease_default_max_uses: 100
+  # Per-Agent concurrency and rate limits protecting Approvers from notification floods.
+  max_pending_per_agent: 20
+  request_rate_limit_per_minute: 60
+  request_rate_limit_burst: 20
+  # IP-keyed brute-force rate limit on POST /login.
+  login_rate_limit_per_minute: 20
+  login_rate_limit_burst: 10
 
 database:
   # SQLite database file stored on the persistent /data volume (zero plaintext secrets stored).
@@ -27,6 +38,7 @@ log:
 
 web:
   # Secret key used to sign Approver Web UI session cookies (generate 32+ random bytes).
+  # Any secret field in this file also supports "env:VAR_NAME" or "file:/path/to/secret".
   session_secret: "replace-with-32-byte-random-hex-session-secret"
   # Keep true behind Caddy HTTPS so session cookies include the Secure flag.
   # Set false only when testing plain HTTP on localhost without TLS.
@@ -86,7 +98,8 @@ policy:
       command_regex: "(^|[;&|\\s])(env|printenv|set|echo\\s+\\$)"
       effect: "deny"
 
-    # Allow routine development secrets to auto-approve for Agents tagged "dev".
+    # Allow routine low-risk development secrets to auto-approve for Agents tagged "dev".
+    # Exceeding max_risk on an auto_approve rule automatically escalates to human approval.
     - name: "auto-approve-dev"
       agent_tags:
         - "dev"
@@ -95,9 +108,11 @@ policy:
       modes:
         - "cli"
         - "api"
+      max_risk: "low"
       effect: "auto_approve"
 
-    # Lock high-sensitivity billing secrets to explicit CLI commands with human approval.
+    # Lock high-sensitivity billing secrets to explicit CLI commands with human approval
+    # and disallow reusable Lease Grants (one_shot only).
     - name: "require-approval-prod-billing-cli"
       agents:
         - "release-agent"
@@ -108,9 +123,12 @@ policy:
       modes:
         - "cli"
       command_regex: "^(stripe|./scripts/billing-)"
+      allow_lease: false
+      max_risk: "medium"
       effect: "require_approval"
 
     # Require human approval for all other production CLI invocations by Agents tagged "prod".
+    # Approvers may grant reusable Leases up to max_lease_ttl for low/medium-risk commands.
     - name: "require-approval-prod"
       agent_tags:
         - "prod"
@@ -118,35 +136,62 @@ policy:
         - "prod/*"
       modes:
         - "cli"
+      allow_lease: true
+      max_lease_ttl: 1h
       effect: "require_approval"
 
-# Outbound Notifiers alert Approvers asynchronously whenever an Access Request enters pending.
+# Outbound Notifiers and interactive two-way approval channels (Standard Webhooks,
+# Telegram inline keyboards, and Feishu Open Platform App interactive cards).
 # Uncomment and configure only the channels you use.
 # Note: When running under Docker Compose, outbound SaaS Notifiers (Telegram, Feishu,
 # external Webhooks) require uncommenting the egress network on the goatwarden service.
 notifiers:
   timeout: 5s
+  # Quick-approve Lease TTL presets offered on interactive cards / webhooks.
+  # lease_presets: [15m, 1h]
 
-  # Generic JSON Webhook Notifier (optionally signed via X-Goatwarden-Signature-256).
+  # Standard Webhooks channel (signs outbound events with webhook-id/timestamp/signature
+  # plus legacy X-Goatwarden-Signature-256). Set webhook_callback below for two-way approvals.
   # webhooks:
   #   - name: "ops-webhook"
   #     url: "https://hooks.example.com/goatwarden"
-  #     secret: "replace-with-webhook-hmac-secret"
+  #     secret: "whsec_replace_with_base64_secret"
   #     headers:
   #       X-Source: "goatwarden-broker"
+  #     events: ["pending", "approved", "denied", "expired"]
   #     timeout: 5s
+  #
+  # webhook_callback:
+  #   secret: "whsec_replace_with_base64_secret"
+  #   allowed_users:
+  #     ext_alice: "alice"
 
-  # Telegram Notifier via Telegram Bot API sendMessage.
+  # Telegram Bot Notifier / interactive approval channel.
+  # Set interactive: true with receive_mode: "polling" (no public URL needed) or "webhook" (/v1/callbacks/telegram).
   # telegram:
   #   name: "telegram-approvers"
-  #   bot_token: "123456789:replace-with-telegram-bot-token"
+  #   bot_token: "env:TELEGRAM_BOT_TOKEN"
   #   chat_ids:
   #     - "-1001234567890"
+  #   interactive: true
+  #   receive_mode: "polling"
+  #   # webhook_secret: "env:TELEGRAM_WEBHOOK_SECRET" # required when receive_mode: "webhook"
+  #   allowed_users:
+  #     "123456789": "alice"
   #   timeout: 5s
 
-  # Feishu custom bot webhook Notifier (supports optional HMAC-SHA256 secret signing).
+  # Feishu channel: supports either one-way custom bot (webhook_url + secret) OR
+  # interactive Open Platform App (app_id + app_secret via official larksuite/oapi-sdk-go/v3).
+  # receive_mode: "websocket" uses outbound long connection (no public callback URL needed);
+  # or "webhook" on /v1/callbacks/feishu.
   # feishu:
   #   name: "feishu-approvers"
-  #   webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/replace-with-hook-id"
-  #   secret: "replace-with-feishu-signing-secret"
+  #   app_id: "cli_replace_with_app_id"
+  #   app_secret: "env:FEISHU_APP_SECRET"
+  #   receive_mode: "websocket"
+  #   chat_ids: ["oc_replace_with_chat_id"]
+  #   # verification_token: "env:FEISHU_VERIFICATION_TOKEN" # for receive_mode: "webhook"
+  #   # encrypt_key: "env:FEISHU_ENCRYPT_KEY"               # optional for receive_mode: "webhook"
+  #   allowed_users:
+  #     "ou_replace_with_open_id": "alice"
   #   timeout: 5s

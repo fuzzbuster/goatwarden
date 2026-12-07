@@ -6,12 +6,13 @@ English | [简体中文](README.zh-CN.md)
 
 ## Key Features
 
-- **Zero Secrets at Rest**: The Broker never stores or caches plaintext secret values in SQLite. Approved secrets are fetched just-in-time from the **Secret Provider** (Infisical OSS, with a narrow `SecretProvider` interface ready for Bitwarden) upon atomic redemption of a single-use (`one_shot`) **Grant**.
-- **Deny-First YAML Policy Engine**: Top-to-bottom first-match **Policy Rules** with default-deny fallback, matching Agent identity/tags, Secret Reference globs (`prod/*`, `prod/**`), execution mode (`cli` vs `api`), optional `command_regex`, and deny-first multi-secret aggregation.
-- **Human-in-the-Loop Approval & Outbound Notifiers**: Pending **Access Requests** trigger non-blocking asynchronous alerts over **Generic JSON Webhook** (HMAC-SHA256), **Telegram Bot**, and **Feishu** (HMAC timestamp+secret signing) with direct links to the Web approval page.
-- **Built-in HTMX Web UI**: Embedded via `embed.FS` (zero CDN dependencies, zero Node build step) with Approver token sign-in (`HttpOnly; SameSite=Lax; Secure` signed cookies), CSRF protection, link-preview-safe `GET` inspection, live-polling `/approvals`, atomic CAS approve/deny, and filterable `/audit` views.
-- **Child Environment Injection & Output Scrubbing**: `goatwarden run` passes secrets to the target process environment without writing an env file, supports same-name, rename, and `gw://` `--env-file` templates, waits via HTTP long-polling (`?wait=20s`), and scrubs raw, URL-encoded, and Base64-encoded secrets (length ≥ 6) across chunk boundaries from child `stdout`/`stderr`.
-- **Immutable Audit Trail**: Every lifecycle event (`agent.created`, `agent.revoked`, `request.created`, `request.auto_approved`, `request.approved`, `request.denied`, `request.expired`, `grant.redeemed`, `command.completed`) is recorded in SQLite with zero plaintext secrets and queryable via `/v1/audit` and `/audit`.
+- **Zero Secrets at Rest**: The Broker never stores or caches plaintext secret values in SQLite. Approved secrets are fetched just-in-time from the **Secret Provider** (Infisical OSS, with a narrow `SecretProvider` interface ready for Bitwarden) upon atomic redemption of a single-use (`one_shot`) or time-bounded reusable (`lease`) **Grant**.
+- **Deny-First YAML Policy Engine & Static Risk Scorer**: Top-to-bottom first-match **Policy Rules** with default-deny fallback, matching Agent identity/tags, Secret Reference globs (`prod/*`, `prod/**`), execution mode (`cli` vs `api`), optional `command_regex`, `allow_lease` / `max_lease_ttl`, and `max_risk` thresholds backed by a deterministic static `argv` risk analyzer (`low` / `medium` / `high`).
+- **Reusable Lease Grants**: Approvers can issue scoped, time-bounded, use-limited **Lease Grants** (command-scoped by default, immediately revocable via Web UI, REST API, or CLI, automatically disabled for `high`-risk commands) so trusted workflows avoid repetitive approval prompts while recording per-use Audit Events.
+- **Interactive Two-Way IM Approvals & Standard Webhooks**: Supports **Standard Webhooks** (bidirectional signed delivery + `/v1/callbacks/webhook` with challenge verification & replay dedup), **Telegram Bot** (`polling` or `webhook` with inline approve/lease/deny buttons), and **Feishu Open Platform App** (official `larksuite/oapi-sdk-go/v3` WebSocket long connection or HTTP callback with interactive cards & cross-channel state sync), alongside one-way Notifiers.
+- **Built-in HTMX + SSE Web UI**: Embedded via `embed.FS` (zero CDN dependencies, zero Node build step) with Approver token sign-in (`HttpOnly; SameSite=Lax; Secure` signed cookies), IP login rate limiting, CSRF protection, risk badges/signals, live SSE + polling `/approvals`, `/leases` management, and `/audit` viewer.
+- **Real-Time CLI, Approver CLI & Agent-Native MCP Server**: `goatwarden run` streams approval decisions via SSE (`/v1/requests/{id}/events`) with automatic `?wait=20s` fallback, injects secrets into child process memory, and scrubs raw/URL/Base64 variants from `stdout`/`stderr`. Approvers get `goatwarden approve` and `goatwarden admin leases`; AI coding agents get `goatwarden mcp` (stdio MCP server).
+- **Tamper-Evident Audit Chain & Hardening**: Every lifecycle event is linked into a sequential SHA-256 hash chain verifiable via `GET /v1/audit/verify`, paired with `BEGIN IMMEDIATE` serialized SQLite writes, versioned migrations, per-Agent request rate limits & pending quotas, idempotent `/complete` callbacks, and `env:`/`file:` config secret indirection.
 - **Single Static Binary & Isolated Deployment**: Pure Go (`CGO_ENABLED=0`, Go 1.27+, `modernc.org/sqlite` + `ent`) with a reference multi-stage `Dockerfile`, internal-network `docker-compose.yml`, and dual-domain `Caddyfile`.
 
 ## Architecture
@@ -167,38 +168,79 @@ PGPASSWORD=gw://prod/MAIN_DB_PASS
 
 All child `stdout` and `stderr` streams pass through a real-time sliding-window scrubber that replaces raw, URL-encoded, and Base64-encoded variants of redeemed secrets (length ≥ 6) with `[REDACTED]`.
 
+### 4. Approve Requests & Manage Leases (Approver CLI)
+
+```sh
+export GOATWARDEN_URL="http://127.0.0.1:8080"
+export GOATWARDEN_APPROVER_TOKEN="dev-approver-token"
+
+# Inspect pending Access Requests (with Risk Level & signals)
+./goatwarden approve list
+./goatwarden approve show <REQUEST_ID>
+
+# Approve one-shot or issue a reusable Lease Grant
+./goatwarden approve allow <REQUEST_ID> --note "looks good"
+./goatwarden approve allow <REQUEST_ID> --lease 15m --max-uses 10 --note "batch window"
+
+# Deny a pending Access Request
+./goatwarden approve deny <REQUEST_ID> --note "avoid shell wrapper"
+
+# List and revoke active Lease Grants
+./goatwarden admin leases list --active
+./goatwarden admin leases revoke <LEASE_ID>
+```
+
+### 5. Agent-Native MCP Server (`goatwarden mcp`)
+
+Expose Goatwarden directly to MCP-compatible AI coding clients (Claude Code, Cursor, Codex, etc.) over `stdio`:
+
+```sh
+export GOATWARDEN_URL="http://127.0.0.1:8080"
+export GOATWARDEN_TOKEN="<AGENT_API_KEY>"
+./goatwarden mcp
+```
+
+Exposed MCP tools (all responses are scrubbed and never contain secret values):
+- `goatwarden_list_secrets` — discover permitted Secret References & effective policy
+- `goatwarden_list_leases` — inspect active Lease Grants owned by this Agent
+- `goatwarden_check_request` — check status, risk signals, and decision notes of an Access Request
+- `goatwarden_run_command` — execute a command with ephemeral secret injection, SSE approval waiting, output scrubbing, and structured error guidance
+
 ## Configuration Reference
 
 See [deploy/goatwarden.example.yaml](deploy/goatwarden.example.yaml) for a full, commented configuration covering:
 
-- `server`: `listen_addr`, `external_url`, `request_default_ttl` (default `5m`), `request_max_ttl` (default `30m`), `grant_ttl` (default `60s`)
-- `database`: SQLite file path (WAL mode, `busy_timeout`, foreign keys)
-- `web`: `session_secret`, `cookie_secure` (default `true`), `session_ttl` (default `12h`)
-- `approvers`: Static Approver IDs and Bearer tokens
+- `server`: `listen_addr`, `external_url`, `request_default_ttl`, `request_max_ttl`, `grant_ttl`, `lease_default_ttl`, `lease_max_ttl`, `lease_default_max_uses`, `max_pending_per_agent`, `request_rate_limit_per_minute`, `request_rate_limit_burst`, `login_rate_limit_per_minute`, `login_rate_limit_burst`
+- `database`: SQLite file path (WAL mode, `BEGIN IMMEDIATE`, versioned migrations)
+- `web`: `session_secret`, `cookie_secure`, `session_ttl`
+- `approvers`: Static Approver IDs and Bearer tokens (all secret fields support `env:VAR` and `file:/path`)
 - `provider`: `infisical` (Universal Auth + `namespaces` mapping) or `memory` (local dev)
-- `policy.rules`: First-match rules (`agents`, `agent_tags`, `secret_refs`, `modes`, `command_regex`, `effect`)
-- `notifiers`: `timeout`, `webhooks[]`, `telegram`, `feishu`
+- `policy.rules`: First-match rules (`agents`, `agent_tags`, `secret_refs`, `modes`, `command_regex`, `max_risk`, `allow_lease`, `max_lease_ttl`, `effect`)
+- `notifiers`: Outbound alerts and bidirectional interactive channels (`timeout`, `lease_presets`, Standard `webhooks[]`, `webhook_callback`, `telegram` polling/webhook, `feishu` custom bot or App WebSocket/webhook)
 
 ## API & Web Routes
 
 | Scope | Method & Path | Description |
 | --- | --- | --- |
 | Agent API | `GET /v1/secrets` | List permitted Secret References and effective policy (no values) |
-| Agent API | `POST /v1/requests` | Submit an Access Request (`cli` or `api` mode) |
+| Agent API | `GET /v1/agent/leases` | List active Lease Grants owned by the authenticated Agent |
+| Agent API | `POST /v1/requests` | Submit an Access Request (`cli` or `api` mode, with static risk scoring) |
 | Agent API | `GET /v1/requests/{id}?wait=20s` | Check status or long-poll until decision/expiry |
-| Agent API | `POST /v1/requests/{id}/redeem` | Atomically redeem an approved `one_shot` Grant (JIT fetch) |
-| Agent API | `POST /v1/requests/{id}/complete` | Best-effort command completion audit report |
-| Admin / Approver API | `GET /v1/approvals` | List Access Requests (filterable by `status`) |
-| Admin / Approver API | `GET /v1/approvals/{id}` | Inspect Access Request details |
-| Admin / Approver API | `POST /v1/approvals/{id}/approve` | Atomically approve and issue a `one_shot` Grant |
+| Agent API | `GET /v1/requests/{id}/events` | Stream live status updates over Server-Sent Events (SSE) |
+| Agent API | `POST /v1/requests/{id}/redeem` | Atomically redeem an approved `one_shot` or `lease` Grant (JIT fetch) |
+| Agent API | `POST /v1/requests/{id}/complete` | Idempotent command completion audit report |
+| Admin / Approver API | `GET /v1/approvals`, `GET /v1/approvals/events` | List Access Requests and stream approval queue SSE events |
+| Admin / Approver API | `GET /v1/approvals/{id}` | Inspect Access Request details, risk signals, and lease eligibility |
+| Admin / Approver API | `POST /v1/approvals/{id}/approve` | Atomically approve and issue a `one_shot` or `lease` Grant |
 | Admin / Approver API | `POST /v1/approvals/{id}/deny` | Atomically deny a pending Access Request |
-| Admin / Approver API | `POST /v1/admin/agents` | Create an Agent (returns API key once) |
-| Admin / Approver API | `GET /v1/admin/agents` | List Agents |
-| Admin / Approver API | `POST /v1/admin/agents/{id}/revoke` | Immediately revoke an Agent |
-| Admin / Approver API | `GET /v1/audit` | Query paginated, filterable Audit Events |
-| Web UI (HTMX) | `GET/POST /login`, `POST /logout` | Approver sign-in / sign-out |
-| Web UI (HTMX) | `GET /approvals`, `GET /approvals/{id}` | Live pending queue & CSRF-protected approval review |
-| Web UI (HTMX) | `GET /audit` | Filterable, paginated Audit Event viewer |
+| Admin / Approver API | `GET /v1/leases`, `POST /v1/leases/{id}/revoke` | List and immediately revoke Lease Grants |
+| Admin / Approver API | `POST /v1/admin/agents`, `GET /v1/admin/agents`, `POST /v1/admin/agents/{id}/revoke` | Create, list, and revoke Agents |
+| Admin / Approver API | `GET /v1/audit`, `GET /v1/audit/verify` | Query Audit Events and verify SHA-256 audit hash chain integrity |
+| IM Callbacks | `POST /v1/callbacks/{webhook,telegram,feishu}` | Signed inbound interactive approval callbacks |
+| Web UI (HTMX + SSE) | `GET/POST /login`, `POST /logout` | Approver sign-in / sign-out |
+| Web UI (HTMX + SSE) | `GET /approvals`, `GET /approvals/events`, `GET /approvals/{id}` | Live pending queue, risk warnings, and CSRF-protected review |
+| Web UI (HTMX + SSE) | `GET /leases`, `POST /leases/{id}/revoke` | Active Lease Grants viewer and revocation |
+| Web UI (HTMX + SSE) | `GET /audit` | Filterable, paginated Audit Event viewer |
 | Health | `GET /healthz` | Liveness probe (`{"status":"ok"}`) |
 
 ## Development & Testing
