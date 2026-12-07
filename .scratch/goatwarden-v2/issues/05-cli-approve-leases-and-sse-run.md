@@ -4,8 +4,8 @@
 
 **Blocked by:** 02, 03, 04
 
-**Status:** needs-triage
+**Status:** resolved
 
-- [ ] Add `goatwarden approve list|show|allow|deny` supporting `--lease`, `--max-uses`, and `--note`.
-- [ ] Add `goatwarden admin leases list|revoke`.
-- [ ] Upgrade `goatwarden run` to consume SSE request events with automatic fallback to `?wait=20s` long-polling, display lease/risk context, and emit structured diagnostics on denials.
+- [x] Add `goatwarden approve list|show|allow|deny` supporting `--lease`, `--max-uses`, and `--note`.
+- [x] Add `goatwarden admin leases list|revoke`.
+- [x] Upgrade `goatwarden run` to consume SSE request events with automatic fallback to `?wait=20s` long-polling, display lease/risk context, and emit structured diagnostics on denials.

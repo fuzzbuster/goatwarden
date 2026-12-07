@@ -152,7 +152,15 @@ func (s *Service) ListApprovals(ctx context.Context, status string) ([]AccessReq
 
 	out := make([]AccessRequestView, 0, len(rows))
 	for _, ar := range rows {
-		out = append(out, toAccessRequestView(ar, ar.Agent, ar.LatestGrant))
+		view := toAccessRequestView(ar, ar.Agent, ar.LatestGrant)
+		if ar.Status == store.AccessRequestStatusPending {
+			allowLease, maxLeaseTTL := s.evaluateRequestLeasePolicy(ar)
+			view.AllowLease = allowLease
+			if allowLease && maxLeaseTTL > 0 {
+				view.MaxLeaseTTLSeconds = int(maxLeaseTTL.Seconds())
+			}
+		}
+		out = append(out, view)
 	}
 	return out, nil
 }

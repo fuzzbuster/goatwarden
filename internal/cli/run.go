@@ -99,6 +99,10 @@ func executeRun(cmd *cobra.Command, args []string, opts *runOptions) error {
 			_, _ = fmt.Fprintf(stderr, "goatwarden: %s\n", err.Error())
 			return &ExitError{Code: ExitCodeDenied, Msg: err.Error(), Err: err, Silent: true}
 		}
+		if errors.Is(err, errRateLimited) || errors.Is(err, errTooManyPending) {
+			_, _ = fmt.Fprintf(stderr, "goatwarden: %s\n", err.Error())
+			return &ExitError{Code: 1, Msg: err.Error(), Err: err, Silent: true}
+		}
 		return err
 	}
 
@@ -107,6 +111,16 @@ func executeRun(cmd *cobra.Command, args []string, opts *runOptions) error {
 		if err != nil {
 			return err
 		}
+	} else if ar.Status == "approved" && ar.Grant != nil && ar.Grant.Mode == "lease" && ar.ApproverID != nil && strings.HasPrefix(*ar.ApproverID, "lease:") {
+		_, _ = fmt.Fprintf(
+			stderr,
+			"goatwarden: access request %s approved via active lease %s (uses %d/%d, expires %s)\n",
+			ar.ID,
+			ar.Grant.ID,
+			ar.Grant.RemainingUses,
+			ar.Grant.MaxUses,
+			ar.Grant.ExpiresAt.UTC().Format(time.RFC3339),
+		)
 	}
 
 	if ar.Status != "approved" {
@@ -158,12 +172,23 @@ func waitForApproval(
 	timeout time.Duration,
 	stderr io.Writer,
 ) (*accessRequestResponse, error) {
-	_, _ = fmt.Fprintf(
-		stderr,
-		"goatwarden: access request %s pending approval (expires at %s)...\n",
-		initial.ID,
-		initial.ExpiresAt.UTC().Format(time.RFC3339),
-	)
+	riskSuffix := formatRiskContext(initial.RiskLevel, initial.RiskReasons)
+	if riskSuffix != "" {
+		_, _ = fmt.Fprintf(
+			stderr,
+			"goatwarden: access request %s pending approval %s (expires at %s)...\n",
+			initial.ID,
+			riskSuffix,
+			initial.ExpiresAt.UTC().Format(time.RFC3339),
+		)
+	} else {
+		_, _ = fmt.Fprintf(
+			stderr,
+			"goatwarden: access request %s pending approval (expires at %s)...\n",
+			initial.ID,
+			initial.ExpiresAt.UTC().Format(time.RFC3339),
+		)
+	}
 
 	waitCtx := parentCtx
 	var cancel context.CancelFunc
@@ -173,6 +198,20 @@ func waitForApproval(
 	}
 
 	current := initial
+
+	// Prefer real-time SSE streaming; automatically degrade to ?wait=20s long-polling
+	// when the Broker or intermediate proxy does not support SSE or drops the stream.
+	if streamed, err := api.StreamAccessRequest(waitCtx, current.ID); err == nil {
+		current = streamed
+	} else if !errors.Is(err, errSSEFallback) {
+		if timeout > 0 && errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+			msg := fmt.Sprintf("access request %s timed out waiting for approval", current.ID)
+			_, _ = fmt.Fprintf(stderr, "goatwarden: %s\n", msg)
+			return nil, &ExitError{Code: ExitCodeTimeout, Msg: msg, Err: context.DeadlineExceeded, Silent: true}
+		}
+		return nil, err
+	}
+
 	for current.Status == "pending" {
 		next, err := api.GetAccessRequest(waitCtx, current.ID, defaultPollWait)
 		if err != nil {
@@ -187,17 +226,46 @@ func waitForApproval(
 	}
 
 	if current.Status == "approved" {
-		_, _ = fmt.Fprintf(stderr, "goatwarden: access request %s approved\n", current.ID)
+		if current.Grant != nil && current.Grant.Mode == "lease" {
+			_, _ = fmt.Fprintf(
+				stderr,
+				"goatwarden: access request %s approved with lease %s (uses %d/%d, expires %s)\n",
+				current.ID,
+				current.Grant.ID,
+				current.Grant.RemainingUses,
+				current.Grant.MaxUses,
+				current.Grant.ExpiresAt.UTC().Format(time.RFC3339),
+			)
+		} else {
+			_, _ = fmt.Fprintf(stderr, "goatwarden: access request %s approved\n", current.ID)
+		}
 	}
 	return current, nil
+}
+
+func formatRiskContext(level string, reasons []string) string {
+	lvl := strings.ToLower(strings.TrimSpace(level))
+	if lvl != "medium" && lvl != "high" {
+		return ""
+	}
+	if len(reasons) > 0 {
+		return fmt.Sprintf("[risk=%s: %s]", lvl, strings.Join(reasons, "; "))
+	}
+	return fmt.Sprintf("[risk=%s]", lvl)
 }
 
 func handleTerminalDecision(ar *accessRequestResponse, stderr io.Writer) error {
 	switch ar.Status {
 	case "denied":
 		msg := fmt.Sprintf("access request %s denied", ar.ID)
+		if ar.ApproverID != nil && strings.TrimSpace(*ar.ApproverID) != "" {
+			msg = fmt.Sprintf("%s by %s", msg, strings.TrimSpace(*ar.ApproverID))
+		}
 		if ar.DecisionNote != nil && strings.TrimSpace(*ar.DecisionNote) != "" {
 			msg = fmt.Sprintf("%s: %s", msg, strings.TrimSpace(*ar.DecisionNote))
+		}
+		if riskCtx := formatRiskContext(ar.RiskLevel, ar.RiskReasons); riskCtx != "" {
+			msg = fmt.Sprintf("%s %s", msg, riskCtx)
 		}
 		_, _ = fmt.Fprintf(stderr, "goatwarden: %s\n", msg)
 		return &ExitError{Code: ExitCodeDenied, Msg: msg, Silent: true}

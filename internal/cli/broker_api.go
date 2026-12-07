@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -23,7 +26,10 @@ const (
 )
 
 var (
-	errPolicyDenied = errors.New("access request denied by policy")
+	errPolicyDenied   = errors.New("access request denied by policy")
+	errRateLimited    = errors.New("rate limit exceeded")
+	errTooManyPending = errors.New("too many pending access requests")
+	errSSEFallback    = errors.New("sse unavailable; fall back to long-polling")
 )
 
 type agentConnFlags struct {
@@ -88,16 +94,74 @@ type createAccessRequestPayload struct {
 	TTLSeconds int      `json:"ttl_seconds,omitempty"`
 }
 
+type grantSummaryResponse struct {
+	ID                  string     `json:"id"`
+	Mode                string     `json:"mode"`
+	ScopeSecretRefs     []string   `json:"scope_secret_refs"`
+	ScopeCommandPattern *string    `json:"scope_command_pattern,omitempty"`
+	MaxUses             int        `json:"max_uses"`
+	RemainingUses       int        `json:"remaining_uses"`
+	ExpiresAt           time.Time  `json:"expires_at"`
+	ConsumedAt          *time.Time `json:"consumed_at,omitempty"`
+	RevokedAt           *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+}
+
 type accessRequestResponse struct {
-	ID           string    `json:"id"`
-	Status       string    `json:"status"`
-	SecretRefs   []string  `json:"secret_refs"`
-	Mode         string    `json:"mode"`
-	Command      []string  `json:"command,omitempty"`
-	Reason       *string   `json:"reason,omitempty"`
-	ApproverID   *string   `json:"approver_id,omitempty"`
-	DecisionNote *string   `json:"decision_note,omitempty"`
-	ExpiresAt    time.Time `json:"expires_at"`
+	ID                 string                `json:"id"`
+	AgentID            string                `json:"agent_id,omitempty"`
+	AgentName          string                `json:"agent_name,omitempty"`
+	AgentTags          []string              `json:"agent_tags,omitempty"`
+	Status             string                `json:"status"`
+	SecretRefs         []string              `json:"secret_refs"`
+	Mode               string                `json:"mode"`
+	Command            []string              `json:"command,omitempty"`
+	Action             *string               `json:"action,omitempty"`
+	Reason             *string               `json:"reason,omitempty"`
+	ApproverID         *string               `json:"approver_id,omitempty"`
+	DecisionNote       *string               `json:"decision_note,omitempty"`
+	ClientIP           string                `json:"client_ip,omitempty"`
+	RiskLevel          string                `json:"risk_level,omitempty"`
+	RiskReasons        []string              `json:"risk_reasons,omitempty"`
+	AllowLease         bool                  `json:"allow_lease,omitempty"`
+	MaxLeaseTTLSeconds int                   `json:"max_lease_ttl_seconds,omitempty"`
+	ExpiresAt          time.Time             `json:"expires_at"`
+	DecidedAt          *time.Time            `json:"decided_at,omitempty"`
+	CreatedAt          time.Time             `json:"created_at,omitempty"`
+	Grant              *grantSummaryResponse `json:"grant,omitempty"`
+}
+
+type listApprovalsPayload struct {
+	Approvals []accessRequestResponse `json:"approvals"`
+}
+
+type decisionPayload struct {
+	Note                string `json:"note,omitempty"`
+	GrantMode           string `json:"grant_mode,omitempty"`
+	LeaseTTL            string `json:"lease_ttl,omitempty"`
+	MaxUses             int    `json:"max_uses,omitempty"`
+	ScopeCommandPattern string `json:"scope_command_pattern,omitempty"`
+}
+
+type leaseResponse struct {
+	ID                  string     `json:"id"`
+	RequestID           string     `json:"request_id"`
+	AgentID             string     `json:"agent_id"`
+	AgentName           string     `json:"agent_name,omitempty"`
+	Mode                string     `json:"mode"`
+	ScopeSecretRefs     []string   `json:"scope_secret_refs"`
+	ScopeCommandPattern *string    `json:"scope_command_pattern,omitempty"`
+	MaxUses             int        `json:"max_uses"`
+	RemainingUses       int        `json:"remaining_uses"`
+	Active              bool       `json:"active"`
+	ExpiresAt           time.Time  `json:"expires_at"`
+	ConsumedAt          *time.Time `json:"consumed_at,omitempty"`
+	RevokedAt           *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt           time.Time  `json:"created_at"`
+}
+
+type listLeasesPayload struct {
+	Leases []leaseResponse `json:"leases"`
 }
 
 type redeemResponsePayload struct {
@@ -129,16 +193,25 @@ type listAgentsPayload struct {
 }
 
 type brokerAPI struct {
-	http *resty.Client
+	baseURL      string
+	token        string
+	http         *resty.Client
+	streamClient *http.Client
 }
 
-func newBrokerAPI(brokerURL, agentKey string) *brokerAPI {
+func newBrokerAPI(brokerURL, token string) *brokerAPI {
+	trimmed := strings.TrimRight(brokerURL, "/")
 	r := resty.New().
-		SetBaseURL(strings.TrimRight(brokerURL, "/")).
-		SetHeader("Authorization", "Bearer "+agentKey).
+		SetBaseURL(trimmed).
+		SetHeader("Authorization", "Bearer "+token).
 		SetHeader("Accept", "application/json").
 		SetTimeout(defaultHTTPTimeout)
-	return &brokerAPI{http: r}
+	return &brokerAPI{
+		baseURL:      trimmed,
+		token:        token,
+		http:         r,
+		streamClient: &http.Client{Timeout: 0},
+	}
 }
 
 func (a *brokerAPI) ListSecrets(ctx context.Context) ([]discoveredSecret, error) {
@@ -182,6 +255,24 @@ func (a *brokerAPI) CreateAccessRequest(ctx context.Context, payload createAcces
 		}
 		return nil, errPolicyDenied
 	}
+	if resp.StatusCode() == http.StatusTooManyRequests {
+		base := errRateLimited
+		if errResp.Error == "too_many_pending" {
+			base = errTooManyPending
+		}
+		msg := strings.TrimSpace(errResp.Message)
+		retryAfter := strings.TrimSpace(resp.Header().Get("Retry-After"))
+		if retryAfter != "" {
+			if msg != "" {
+				return nil, fmt.Errorf("%w: %s (retry after %ss)", base, msg, retryAfter)
+			}
+			return nil, fmt.Errorf("%w (retry after %ss)", base, retryAfter)
+		}
+		if msg != "" {
+			return nil, fmt.Errorf("%w: %s", base, msg)
+		}
+		return nil, base
+	}
 	if resp.StatusCode() != http.StatusCreated {
 		return nil, errors.New(errResp.format(resp.StatusCode()))
 	}
@@ -209,6 +300,101 @@ func (a *brokerAPI) GetAccessRequest(ctx context.Context, requestID string, wait
 		return nil, errors.New(errResp.format(resp.StatusCode()))
 	}
 	return &okResp, nil
+}
+
+// StreamAccessRequest consumes GET /v1/requests/{id}/events (SSE) until a non-pending
+// status frame arrives or ctx ends. If SSE is unsupported or the stream ends prematurely
+// while pending, it returns an error wrapping errSSEFallback so the caller can degrade
+// seamlessly to ?wait=20s long-polling.
+func (a *brokerAPI) StreamAccessRequest(ctx context.Context, requestID string) (*accessRequestResponse, error) {
+	endpoint := a.baseURL + "/v1/requests/" + url.PathEscape(requestID) + "/events"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build sse request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+a.token)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Cache-Control", "no-cache")
+
+	resp, err := a.streamClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("%w: %v", errSSEFallback, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		return nil, fmt.Errorf("%w: HTTP %d", errSSEFallback, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		var errResp brokerAPIError
+		_ = json.NewDecoder(resp.Body).Decode(&errResp)
+		return nil, errors.New(errResp.format(resp.StatusCode))
+	}
+	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		return nil, fmt.Errorf("%w: unexpected content-type %q", errSSEFallback, resp.Header.Get("Content-Type"))
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	var (
+		eventName string
+		dataLines []string
+	)
+	dispatch := func() (*accessRequestResponse, bool) {
+		if len(dataLines) == 0 {
+			eventName = ""
+			return nil, false
+		}
+		raw := strings.Join(dataLines, "\n")
+		ev := eventName
+		eventName = ""
+		dataLines = dataLines[:0]
+
+		if ev != "" && ev != "status" {
+			return nil, false
+		}
+		var ar accessRequestResponse
+		if err := json.Unmarshal([]byte(raw), &ar); err != nil {
+			return nil, false
+		}
+		if ar.Status != "" && ar.Status != "pending" {
+			return &ar, true
+		}
+		return nil, false
+	}
+
+	for scanner.Scan() {
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			if ar, done := dispatch(); done {
+				return ar, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "event:"):
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		case strings.HasPrefix(line, "data:"):
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	if ar, done := dispatch(); done {
+		return ar, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", errSSEFallback, err)
+	}
+	return nil, fmt.Errorf("%w: stream closed before terminal decision", errSSEFallback)
 }
 
 func (a *brokerAPI) RedeemAccessRequest(ctx context.Context, requestID string) (map[string]string, error) {
@@ -252,6 +438,136 @@ func (a *brokerAPI) CompleteAccessRequest(ctx context.Context, requestID string,
 		return errors.New(errResp.format(resp.StatusCode()))
 	}
 	return nil
+}
+
+func (a *brokerAPI) ListApprovals(ctx context.Context, status string) ([]accessRequestResponse, error) {
+	var okResp listApprovalsPayload
+	var errResp brokerAPIError
+
+	req := a.http.R().
+		SetContext(ctx).
+		SetResult(&okResp).
+		SetError(&errResp)
+	if trimmed := strings.TrimSpace(status); trimmed != "" {
+		req.SetQueryParam("status", trimmed)
+	}
+	resp, err := req.Get("/v1/approvals")
+	if err != nil {
+		return nil, fmt.Errorf("list approvals from broker: %w", err)
+	}
+	if resp.StatusCode() != http.StatusOK {
+		return nil, errors.New(errResp.format(resp.StatusCode()))
+	}
+	if okResp.Approvals == nil {
+		return []accessRequestResponse{}, nil
+	}
+	return okResp.Approvals, nil
+}
+
+func (a *brokerAPI) GetApproval(ctx context.Context, requestID string) (*accessRequestResponse, error) {
+	var okResp accessRequestResponse
+	var errResp brokerAPIError
+
+	resp, err := a.http.R().
+		SetContext(ctx).
+		SetPathParam("id", requestID).
+		SetResult(&okResp).
+		SetError(&errResp).
+		Get("/v1/approvals/{id}")
+	if err != nil {
+		return nil, fmt.Errorf("get approval %s from broker: %w", requestID, err)
+	}
+	if resp.StatusCode() != http.StatusOK {
+		return nil, errors.New(errResp.format(resp.StatusCode()))
+	}
+	return &okResp, nil
+}
+
+func (a *brokerAPI) ApproveRequest(ctx context.Context, requestID string, body decisionPayload) (*accessRequestResponse, error) {
+	var okResp accessRequestResponse
+	var errResp brokerAPIError
+
+	resp, err := a.http.R().
+		SetContext(ctx).
+		SetPathParam("id", requestID).
+		SetBody(body).
+		SetResult(&okResp).
+		SetError(&errResp).
+		Post("/v1/approvals/{id}/approve")
+	if err != nil {
+		return nil, fmt.Errorf("approve access request %s: %w", requestID, err)
+	}
+	if resp.StatusCode() != http.StatusOK {
+		return nil, errors.New(errResp.format(resp.StatusCode()))
+	}
+	return &okResp, nil
+}
+
+func (a *brokerAPI) DenyRequest(ctx context.Context, requestID string, note string) (*accessRequestResponse, error) {
+	var okResp accessRequestResponse
+	var errResp brokerAPIError
+
+	resp, err := a.http.R().
+		SetContext(ctx).
+		SetPathParam("id", requestID).
+		SetBody(decisionPayload{Note: note}).
+		SetResult(&okResp).
+		SetError(&errResp).
+		Post("/v1/approvals/{id}/deny")
+	if err != nil {
+		return nil, fmt.Errorf("deny access request %s: %w", requestID, err)
+	}
+	if resp.StatusCode() != http.StatusOK {
+		return nil, errors.New(errResp.format(resp.StatusCode()))
+	}
+	return &okResp, nil
+}
+
+func (a *brokerAPI) ListLeases(ctx context.Context, agentFilter string, activeOnly bool) ([]leaseResponse, error) {
+	var okResp listLeasesPayload
+	var errResp brokerAPIError
+
+	req := a.http.R().
+		SetContext(ctx).
+		SetResult(&okResp).
+		SetError(&errResp)
+	if trimmed := strings.TrimSpace(agentFilter); trimmed != "" {
+		req.SetQueryParam("agent", trimmed)
+	}
+	if activeOnly {
+		req.SetQueryParam("active_only", "true")
+	}
+
+	resp, err := req.Get("/v1/leases")
+	if err != nil {
+		return nil, fmt.Errorf("list leases from broker: %w", err)
+	}
+	if resp.StatusCode() != http.StatusOK {
+		return nil, errors.New(errResp.format(resp.StatusCode()))
+	}
+	if okResp.Leases == nil {
+		return []leaseResponse{}, nil
+	}
+	return okResp.Leases, nil
+}
+
+func (a *brokerAPI) RevokeLease(ctx context.Context, leaseID string) (*leaseResponse, error) {
+	var okResp leaseResponse
+	var errResp brokerAPIError
+
+	resp, err := a.http.R().
+		SetContext(ctx).
+		SetPathParam("id", leaseID).
+		SetResult(&okResp).
+		SetError(&errResp).
+		Post("/v1/leases/{id}/revoke")
+	if err != nil {
+		return nil, fmt.Errorf("revoke lease %s on broker: %w", leaseID, err)
+	}
+	if resp.StatusCode() != http.StatusOK {
+		return nil, errors.New(errResp.format(resp.StatusCode()))
+	}
+	return &okResp, nil
 }
 
 func (a *brokerAPI) CreateAgent(ctx context.Context, name string, tags []string) (*adminAgentResponse, error) {

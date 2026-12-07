@@ -45,7 +45,156 @@ func newAdminCmd() *cobra.Command {
 	adminCmd.PersistentFlags().StringVar(&conn.approverToken, "approver-token", "", "Approver bearer token (env: GOATWARDEN_APPROVER_TOKEN)")
 
 	adminCmd.AddCommand(newAdminAgentsCmd(&conn))
+	adminCmd.AddCommand(newAdminLeasesCmd(&conn))
 	return adminCmd
+}
+
+func newAdminLeasesCmd(conn *adminConnFlags) *cobra.Command {
+	leasesCmd := &cobra.Command{
+		Use:   "leases",
+		Short: "Inspect and revoke Broker Lease Grants",
+	}
+
+	leasesCmd.AddCommand(
+		newAdminLeasesListCmd(conn),
+		newAdminLeasesRevokeCmd(conn),
+	)
+	return leasesCmd
+}
+
+func newAdminLeasesListCmd(conn *adminConnFlags) *cobra.Command {
+	var (
+		agentFilter string
+		activeOnly  bool
+		jsonOutput  bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List Lease Grants (optionally filtered by Agent or active status)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			brokerURL, approverToken, err := conn.resolve()
+			if err != nil {
+				return err
+			}
+
+			api := newBrokerAPI(brokerURL, approverToken)
+			leases, err := api.ListLeases(cmd.Context(), agentFilter, activeOnly)
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			if jsonOutput {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(listLeasesPayload{Leases: leases})
+			}
+
+			if len(leases) == 0 {
+				_, err := fmt.Fprintln(out, "No Lease Grants found.")
+				return err
+			}
+
+			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			if _, err := fmt.Fprintln(tw, "ID\tAGENT\tSTATUS\tUSES\tSECRETS\tSCOPE\tEXPIRES AT"); err != nil {
+				return err
+			}
+			for _, l := range leases {
+				agentLabel := l.AgentName
+				if agentLabel == "" {
+					agentLabel = l.AgentID
+				}
+				status := leaseStatusLabel(&l)
+				scope := "*"
+				if l.ScopeCommandPattern != nil && strings.TrimSpace(*l.ScopeCommandPattern) != "" {
+					scope = strings.TrimSpace(*l.ScopeCommandPattern)
+				}
+				if _, err := fmt.Fprintf(
+					tw,
+					"%s\t%s\t%s\t%d/%d\t%s\t%s\t%s\n",
+					l.ID,
+					agentLabel,
+					status,
+					l.RemainingUses,
+					l.MaxUses,
+					strings.Join(l.ScopeSecretRefs, ","),
+					scope,
+					l.ExpiresAt.UTC().Format(time.RFC3339),
+				); err != nil {
+					return err
+				}
+			}
+			return tw.Flush()
+		},
+	}
+
+	cmd.Flags().StringVar(&agentFilter, "agent", "", "Filter Lease Grants by Agent ID or name")
+	cmd.Flags().BoolVar(&activeOnly, "active", false, "Only show currently active Lease Grants")
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output Lease Grants as JSON")
+	return cmd
+}
+
+func newAdminLeasesRevokeCmd(conn *adminConnFlags) *cobra.Command {
+	var jsonOutput bool
+
+	cmd := &cobra.Command{
+		Use:   "revoke <lease-id>",
+		Short: "Immediately revoke a Lease Grant",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			leaseID := strings.TrimSpace(args[0])
+			if leaseID == "" {
+				return fmt.Errorf("lease id is required")
+			}
+
+			brokerURL, approverToken, err := conn.resolve()
+			if err != nil {
+				return err
+			}
+
+			api := newBrokerAPI(brokerURL, approverToken)
+			revoked, err := api.RevokeLease(cmd.Context(), leaseID)
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			if jsonOutput {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(revoked)
+			}
+
+			revokedAt := ""
+			if revoked.RevokedAt != nil {
+				revokedAt = revoked.RevokedAt.UTC().Format(time.RFC3339)
+			}
+			agentLabel := revoked.AgentName
+			if agentLabel == "" {
+				agentLabel = revoked.AgentID
+			}
+			_, err = fmt.Fprintf(out, "Lease %s (agent %s) revoked at %s.\n", revoked.ID, agentLabel, revokedAt)
+			return err
+		},
+	}
+
+	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Output revoked Lease Grant as JSON")
+	return cmd
+}
+
+func leaseStatusLabel(l *leaseResponse) string {
+	if l.RevokedAt != nil {
+		return "revoked"
+	}
+	if l.Active {
+		return "active"
+	}
+	if l.RemainingUses <= 0 {
+		return "exhausted"
+	}
+	return "expired"
 }
 
 func newAdminAgentsCmd(conn *adminConnFlags) *cobra.Command {

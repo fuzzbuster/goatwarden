@@ -50,6 +50,7 @@ type testBrokerOpts struct {
 	namespaces        []string
 	requestDefaultTTL time.Duration
 	maxPollWait       time.Duration
+	disableSSE        bool
 	onRequest         func(r *http.Request)
 }
 
@@ -127,10 +128,16 @@ func newCLITestEnv(t *testing.T, opts testBrokerOpts) *cliTestEnv {
 	}
 
 	handler := apiSrv.Handler()
-	if opts.onRequest != nil {
+	if opts.onRequest != nil || opts.disableSSE {
 		base := handler
 		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			opts.onRequest(r)
+			if opts.onRequest != nil {
+				opts.onRequest(r)
+			}
+			if opts.disableSSE && strings.HasSuffix(r.URL.Path, "/events") {
+				http.NotFound(w, r)
+				return
+			}
 			base.ServeHTTP(w, r)
 		})
 	}
@@ -674,21 +681,26 @@ func (e *cliTestEnv) decideApproval(requestID, action, note string) {
 }
 
 func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
-	t.Run("long poll waits with ?wait=20s then runs on human approval", func(t *testing.T) {
+	t.Run("prefers SSE stream then runs immediately on human approval", func(t *testing.T) {
 		var mu sync.Mutex
+		var observedSSE int
 		var observedPollWaits []string
-		pollSeenCh := make(chan struct{}, 1)
+		sseSeenCh := make(chan struct{}, 1)
 
 		env := newCLITestEnv(t, testBrokerOpts{
 			onRequest: func(r *http.Request) {
 				if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/requests/") {
 					mu.Lock()
-					observedPollWaits = append(observedPollWaits, r.URL.Query().Get("wait"))
-					mu.Unlock()
-					select {
-					case pollSeenCh <- struct{}{}:
-					default:
+					if strings.HasSuffix(r.URL.Path, "/events") {
+						observedSSE++
+						select {
+						case sseSeenCh <- struct{}{}:
+						default:
+						}
+					} else {
+						observedPollWaits = append(observedPollWaits, r.URL.Query().Get("wait"))
 					}
+					mu.Unlock()
 				}
 			},
 		})
@@ -725,11 +737,11 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 			t.Fatalf("pending.Command = %v, want exact helper argv", pending.Command)
 		}
 
-		// Wait for CLI to issue its long-poll request before approving.
+		// Wait for CLI to subscribe to SSE stream before approving.
 		select {
-		case <-pollSeenCh:
+		case <-sseSeenCh:
 		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for CLI long-poll GET /v1/requests/{id}")
+			t.Fatalf("timed out waiting for CLI SSE GET /v1/requests/{id}/events")
 		}
 
 		env.decideApproval(pending.ID, "approve", "looks safe")
@@ -760,10 +772,14 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		}
 
 		mu.Lock()
+		sseHits := observedSSE
 		waits := append([]string(nil), observedPollWaits...)
 		mu.Unlock()
-		if len(waits) == 0 || waits[0] != "20s" {
-			t.Fatalf("observed long-poll wait query params = %v, want [20s ...]", waits)
+		if sseHits == 0 {
+			t.Fatalf("expected SSE endpoint to be used, got sseHits=%d waits=%v", sseHits, waits)
+		}
+		if len(waits) != 0 {
+			t.Fatalf("expected zero long-poll fallbacks when SSE succeeds, got waits=%v", waits)
 		}
 
 		events, _ := env.queryAudit("command.completed")
@@ -772,17 +788,20 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		}
 	})
 
-	t.Run("long poll continues across multiple poll windows until approval", func(t *testing.T) {
+	t.Run("falls back to ?wait=20s long poll across multiple windows when SSE is unavailable", func(t *testing.T) {
 		var mu sync.Mutex
 		pollCount := 0
+		var observedWaits []string
 		secondPollCh := make(chan struct{}, 1)
 
 		env := newCLITestEnv(t, testBrokerOpts{
 			maxPollWait: 40 * time.Millisecond,
+			disableSSE:  true,
 			onRequest: func(r *http.Request) {
-				if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/requests/") {
+				if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/requests/") && !strings.HasSuffix(r.URL.Path, "/events") {
 					mu.Lock()
 					pollCount++
+					observedWaits = append(observedWaits, r.URL.Query().Get("wait"))
 					c := pollCount
 					mu.Unlock()
 					if c >= 2 {
@@ -818,7 +837,7 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		select {
 		case <-secondPollCh:
 		case <-time.After(3 * time.Second):
-			t.Fatalf("expected CLI to continue polling across multiple poll windows")
+			t.Fatalf("expected CLI to fall back and continue polling across multiple poll windows")
 		}
 
 		env.decideApproval(pending.ID, "approve", "approved after multiple polls")
@@ -829,6 +848,12 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		}
 		if !strings.Contains(res.stdout, sha256Hex("pg_prod_super_secret_password")) {
 			t.Fatalf("stdout missing injected MAIN_DB_PASS sha256: %q", res.stdout)
+		}
+		mu.Lock()
+		waits := append([]string(nil), observedWaits...)
+		mu.Unlock()
+		if len(waits) < 2 || waits[0] != "20s" {
+			t.Fatalf("expected fallback long-poll waits starting with 20s, got %v", waits)
 		}
 	})
 
