@@ -20,6 +20,7 @@ import (
 	"github.com/goatwarden/goatwarden/internal/cli"
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/config"
+	"github.com/goatwarden/goatwarden/internal/provider/bitwarden"
 	"github.com/goatwarden/goatwarden/internal/store/entstore"
 )
 
@@ -116,8 +117,147 @@ provider:
 		t.Fatalf("unexpected memory provider result: vals=%v err=%v", vals, err)
 	}
 
-	if _, err := cli.BuildSecretProvider(config.ProviderConfig{Type: "bitwarden"}, clock.RealClock{}); err == nil {
+	if _, err := cli.BuildSecretProvider(config.ProviderConfig{Type: "unknown-provider"}, clock.RealClock{}); err == nil {
 		t.Fatalf("expected error for unsupported provider type")
+	}
+	if _, err := cli.BuildSecretProvider(config.ProviderConfig{Type: "bitwarden"}, clock.RealClock{}); err == nil {
+		t.Fatalf("expected error for unconfigured bitwarden provider")
+	}
+}
+
+func TestBuildSecretProviderSelectsBitwardenFromYAMLConfig(t *testing.T) {
+	const (
+		email          = "bw-wire@example.com"
+		masterPassword = "wire-master-password"
+		clientID       = "user.wired-client-id"
+		clientSecret   = "wired-client-secret"
+	)
+	kdf := bitwarden.KDFConfig{
+		Type:       bitwarden.KDFPBKDF2SHA256,
+		Iterations: 5000,
+	}
+	masterKey, err := bitwarden.DeriveMasterKey(masterPassword, email, kdf)
+	if err != nil {
+		t.Fatalf("DeriveMasterKey: %v", err)
+	}
+	stretched, err := bitwarden.StretchMasterKey(masterKey)
+	if err != nil {
+		t.Fatalf("StretchMasterKey: %v", err)
+	}
+	rawUserKey := make([]byte, 64)
+	for i := range rawUserKey {
+		rawUserKey[i] = byte(i + 1)
+	}
+	userSymKey, err := bitwarden.ParseSymmetricKey(rawUserKey)
+	if err != nil {
+		t.Fatalf("ParseSymmetricKey: %v", err)
+	}
+	protectedKey, err := bitwarden.EncryptBytes(rawUserKey, stretched, bitwarden.EncTypeAesCbc256HmacSha256B64)
+	if err != nil {
+		t.Fatalf("encrypt protected key: %v", err)
+	}
+	encFolder, err := bitwarden.EncryptBytes([]byte("prod"), userSymKey, bitwarden.EncTypeAesCbc256HmacSha256B64)
+	if err != nil {
+		t.Fatalf("encrypt folder: %v", err)
+	}
+	encItemName, err := bitwarden.EncryptBytes([]byte("STRIPE_KEY"), userSymKey, bitwarden.EncTypeAesCbc256HmacSha256B64)
+	if err != nil {
+		t.Fatalf("encrypt item name: %v", err)
+	}
+	encSecretVal, err := bitwarden.EncryptBytes([]byte("sk_bw_wired_789"), userSymKey, bitwarden.EncTypeAesCbc256HmacSha256B64)
+	if err != nil {
+		t.Fatalf("encrypt secret val: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/identity/connect/token":
+			if err := r.ParseForm(); err != nil || r.FormValue("client_id") != clientID || r.FormValue("client_secret") != clientSecret {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "bw-wired-tok",
+				"expires_in":    3600,
+				"token_type":    "Bearer",
+				"Key":           protectedKey,
+				"Kdf":           kdf.Type,
+				"KdfIterations": kdf.Iterations,
+			})
+		case "/api/sync":
+			if r.Header.Get("Authorization") != "Bearer bw-wired-tok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			folderID := "fld-prod"
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(bitwarden.SyncResponse{
+				Profile: bitwarden.SyncProfile{
+					ID:    "u-1",
+					Email: email,
+					Key:   protectedKey,
+				},
+				Folders: []bitwarden.SyncFolder{
+					{ID: folderID, Name: encFolder},
+				},
+				Ciphers: []bitwarden.SyncCipher{
+					{
+						ID:       "c-1",
+						Type:     bitwarden.CipherTypeSecureNote,
+						FolderID: &folderID,
+						Name:     encItemName,
+						Notes:    &encSecretVal,
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	rawYAML := fmt.Sprintf(`
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: %q
+    client_id: %q
+    client_secret: %q
+    master_password: %q
+  namespaces:
+    prod:
+      folder: "prod"
+      mode: "item"
+`, srv.URL, clientID, clientSecret, masterPassword)
+
+	cfg, err := config.Parse([]byte(rawYAML))
+	if err != nil {
+		t.Fatalf("config.Parse failed: %v", err)
+	}
+
+	sp, err := cli.BuildSecretProvider(cfg.Provider, clock.NewFake(time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)))
+	if err != nil {
+		t.Fatalf("BuildSecretProvider(bitwarden) failed: %v", err)
+	}
+	if closer, ok := sp.(io.Closer); ok {
+		defer func() { _ = closer.Close() }()
+	}
+
+	keys, err := sp.ListSecrets(context.Background(), "prod")
+	if err != nil {
+		t.Fatalf("ListSecrets failed: %v", err)
+	}
+	if !slices.Equal(keys, []string{"STRIPE_KEY"}) {
+		t.Fatalf("ListSecrets = %v, want [STRIPE_KEY]", keys)
+	}
+
+	vals, err := sp.FetchSecrets(context.Background(), "prod", []string{"STRIPE_KEY"})
+	if err != nil {
+		t.Fatalf("FetchSecrets failed: %v", err)
+	}
+	if len(vals) != 1 || vals["STRIPE_KEY"] != "sk_bw_wired_789" {
+		t.Fatalf("unexpected fetched values: %v", vals)
 	}
 }
 

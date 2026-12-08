@@ -111,3 +111,34 @@ web:
 		t.Fatalf("expected empty secret file error, got %v", err)
 	}
 }
+
+func TestSecretRefIndirectionBitwardenCredentials(t *testing.T) {
+	t.Setenv("GW_TEST_BW_CLIENT_ID", "user.env-client-id")
+	t.Setenv("GW_TEST_BW_CLIENT_SECRET", "env-bw-secret")
+
+	mpFile := filepath.Join(t.TempDir(), "master_password")
+	if err := os.WriteFile(mpFile, []byte("file-master-password\n"), 0o600); err != nil {
+		t.Fatalf("write master password file: %v", err)
+	}
+
+	cfg, err := config.Parse([]byte(`
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: "http://vaultwarden:80"
+    client_id: "env:GW_TEST_BW_CLIENT_ID"
+    client_secret: "env:GW_TEST_BW_CLIENT_SECRET"
+    master_password: "file:` + mpFile + `"
+  namespaces:
+    dev:
+      folder: "dev"
+`))
+	if err != nil {
+		t.Fatalf("config.Parse bitwarden secret refs failed: %v", err)
+	}
+	if cfg.Provider.Bitwarden.ClientID != "user.env-client-id" ||
+		cfg.Provider.Bitwarden.ClientSecret != "env-bw-secret" ||
+		cfg.Provider.Bitwarden.MasterPassword != "file-master-password" {
+		t.Fatalf("unexpected resolved bitwarden creds: %+v", cfg.Provider.Bitwarden)
+	}
+}

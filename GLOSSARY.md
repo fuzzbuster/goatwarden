@@ -13,7 +13,7 @@ An authenticated non-human or CLI caller (such as an AI coding agent, automation
 _Avoid_: Client, caller, bot, service account
 
 **Secret Provider**:
-An upstream secret storage system (such as Infisical) that only the Broker can talk to directly.
+An upstream secret storage system (such as Infisical OSS or Bitwarden / Vaultwarden / NodeWarden) that only the Broker can talk to directly.
 _Avoid_: Vault, secret store, upstream
 
 **Namespace**:

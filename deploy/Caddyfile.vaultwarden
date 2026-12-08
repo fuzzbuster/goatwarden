@@ -1,0 +1,22 @@
+# Dual-domain Caddy configuration for Goatwarden + Vaultwarden.
+
+{$VAULTWARDEN_DOMAIN:vault.example.com} {
+	# Recommended: restrict Vaultwarden web vault management to private LAN / Tailscale CIDRs.
+	# @vault_restricted {
+	# 	not remote_ip 127.0.0.1 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10
+	# }
+	# respond @vault_restricted 403
+
+	reverse_proxy vaultwarden:80
+}
+
+{$GOATWARDEN_DOMAIN:gw.example.com} {
+	# Optional: restrict Approver / Admin routes to private LAN or Tailscale CIDRs.
+	# @approver_restricted {
+	# 	path /v1/admin/* /v1/approvals /v1/approvals/* /v1/audit /v1/audit/* /approvals /approvals/* /leases /leases/* /audit /login /logout
+	# 	not remote_ip 127.0.0.1 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10
+	# }
+	# respond @approver_restricted 403
+
+	reverse_proxy goatwarden:8080
+}

@@ -371,6 +371,257 @@ provider:
 	}
 }
 
+func TestParseYAMLConfigBitwardenProviderAndNamespaces(t *testing.T) {
+	cfg, err := config.Parse([]byte(`
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: "http://vaultwarden:80"
+    client_id: "user.11111111-2222-3333-4444-555555555555"
+    client_secret: "bw-secret-123"
+    master_password: "master-password-123"
+    timeout: 10s
+  namespaces:
+    dev:
+      folder: "dev"
+    prod/billing:
+      organization_id: "org-1"
+      collection: "prod-billing"
+      mode: "item"
+      field: "field:API_KEY"
+    app/env:
+      folder_id: "fld-app"
+      item: "backend-env"
+      mode: "fields"
+`))
+	if err != nil {
+		t.Fatalf("Parse bitwarden config failed: %v", err)
+	}
+	if cfg.Provider.Type != "bitwarden" {
+		t.Fatalf("provider.type = %q, want bitwarden", cfg.Provider.Type)
+	}
+	if cfg.Provider.Bitwarden.AuthMode != "api_key" {
+		t.Fatalf("bitwarden.auth_mode = %q, want default api_key", cfg.Provider.Bitwarden.AuthMode)
+	}
+	if cfg.Provider.Namespaces["dev"].Mode != "item" {
+		t.Fatalf("dev mode = %q, want default item", cfg.Provider.Namespaces["dev"].Mode)
+	}
+	if cfg.Provider.Namespaces["dev"].SecretPath != "" {
+		t.Fatalf("expected bitwarden namespace secret_path to stay empty, got %q", cfg.Provider.Namespaces["dev"].SecretPath)
+	}
+	gotNamespaces := cfg.Provider.ConfiguredNamespaces()
+	wantNamespaces := []string{"app/env", "dev", "prod/billing"}
+	if len(gotNamespaces) != len(wantNamespaces) || gotNamespaces[0] != wantNamespaces[0] || gotNamespaces[1] != wantNamespaces[1] || gotNamespaces[2] != wantNamespaces[2] {
+		t.Fatalf("configured namespaces = %v, want %v", gotNamespaces, wantNamespaces)
+	}
+
+	// Password auth mode with explicit identity_url + api_url (no base_url).
+	pwCfg, err := config.Parse([]byte(`
+provider:
+  type: "bitwarden"
+  bitwarden:
+    identity_url: "https://identity.bitwarden.com"
+    api_url: "https://api.bitwarden.com"
+    auth_mode: "password"
+    email: "bot@example.com"
+    master_password: "master-password-123"
+  namespaces:
+    prod:
+      collection_id: "col-prod"
+`))
+	if err != nil {
+		t.Fatalf("Parse bitwarden password config failed: %v", err)
+	}
+	if pwCfg.Provider.Bitwarden.AuthMode != "password" {
+		t.Fatalf("auth_mode = %q, want password", pwCfg.Provider.Bitwarden.AuthMode)
+	}
+}
+
+func TestParseYAMLConfigRejectsInvalidBitwardenConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "missing urls",
+			yaml: `
+provider:
+  type: "bitwarden"
+  bitwarden:
+    client_id: "user.1"
+    client_secret: "sec"
+    master_password: "mp"
+  namespaces:
+    dev:
+      folder: "dev"
+`,
+		},
+		{
+			name: "identity_url without api_url or base_url",
+			yaml: `
+provider:
+  type: "bitwarden"
+  bitwarden:
+    identity_url: "https://identity.bitwarden.com"
+    client_id: "user.1"
+    client_secret: "sec"
+    master_password: "mp"
+  namespaces:
+    dev:
+      folder: "dev"
+`,
+		},
+		{
+			name: "placeholder master_password",
+			yaml: `
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: "http://vaultwarden:80"
+    client_id: "user.1"
+    client_secret: "sec"
+    master_password: "replace-with-bitwarden-master-password"
+  namespaces:
+    dev:
+      folder: "dev"
+`,
+		},
+		{
+			name: "password mode missing email",
+			yaml: `
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: "http://vaultwarden:80"
+    auth_mode: "password"
+    master_password: "mp"
+  namespaces:
+    dev:
+      folder: "dev"
+`,
+		},
+		{
+			name: "unsupported auth_mode",
+			yaml: `
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: "http://vaultwarden:80"
+    auth_mode: "oauth"
+    master_password: "mp"
+  namespaces:
+    dev:
+      folder: "dev"
+`,
+		},
+		{
+			name: "mixing infisical fields on bitwarden namespace",
+			yaml: `
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: "http://vaultwarden:80"
+    client_id: "user.1"
+    client_secret: "sec"
+    master_password: "mp"
+  namespaces:
+    dev:
+      folder: "dev"
+      workspace_id: "ws-1"
+`,
+		},
+		{
+			name: "mixing bitwarden fields on infisical namespace",
+			yaml: `
+provider:
+  type: "infisical"
+  infisical:
+    base_url: "http://infisical:8080"
+    client_id: "cid"
+    client_secret: "csec"
+  namespaces:
+    dev:
+      workspace_id: "ws-1"
+      environment: "dev"
+      folder: "dev"
+`,
+		},
+		{
+			name: "folder and folder_id mutually exclusive",
+			yaml: `
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: "http://vaultwarden:80"
+    client_id: "user.1"
+    client_secret: "sec"
+    master_password: "mp"
+  namespaces:
+    dev:
+      folder: "dev"
+      folder_id: "fld-1"
+`,
+		},
+		{
+			name: "folder and collection combined",
+			yaml: `
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: "http://vaultwarden:80"
+    client_id: "user.1"
+    client_secret: "sec"
+    master_password: "mp"
+  namespaces:
+    dev:
+      folder: "dev"
+      collection: "prod"
+`,
+		},
+		{
+			name: "fields mode without item",
+			yaml: `
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: "http://vaultwarden:80"
+    client_id: "user.1"
+    client_secret: "sec"
+    master_password: "mp"
+  namespaces:
+    dev:
+      folder: "dev"
+      mode: "fields"
+`,
+		},
+		{
+			name: "invalid item field selector",
+			yaml: `
+provider:
+  type: "bitwarden"
+  bitwarden:
+    base_url: "http://vaultwarden:80"
+    client_id: "user.1"
+    client_secret: "sec"
+    master_password: "mp"
+  namespaces:
+    dev:
+      folder: "dev"
+      mode: "item"
+      field: "field:"
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(tc.yaml)); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
 func TestConfiguredNamespacesCollectsAndSortsNamespaces(t *testing.T) {
 	cfg, err := config.Parse([]byte(`
 provider:

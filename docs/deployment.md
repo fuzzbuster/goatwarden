@@ -121,3 +121,35 @@ You can run the Broker directly as a single static binary using `provider.type: 
 CGO_ENABLED=0 go build -o goatwarden ./cmd/goatwarden
 ./goatwarden server --config ./local-dev.yaml
 ```
+
+## Using Bitwarden, Vaultwarden, or NodeWarden as Secret Provider
+
+Goatwarden includes a native pure-Go (`CGO_ENABLED=0`) Bitwarden E2EE provider (`provider.type: "bitwarden"`) compatible with **official Bitwarden** (Cloud US/EU and self-hosted), **Vaultwarden**, and **NodeWarden**. No external `bw` CLI binary or disk state cache is used.
+
+### Lightweight Vaultwarden Stack
+
+If you prefer a minimal SQLite-only stack without PostgreSQL or Redis, use `deploy/docker-compose.vaultwarden.yml` and `deploy/Caddyfile.vaultwarden`:
+
+```sh
+# 1. Start Caddy and Vaultwarden, register a dedicated least-privilege account,
+#    then disable signups (VAULTWARDEN_SIGNUPS_ALLOWED=false)
+docker compose -f deploy/docker-compose.vaultwarden.yml up -d caddy
+
+# 2. Generate a Personal API Key (Settings -> Security -> Keys) for the dedicated account
+#    and configure deploy/goatwarden.yaml with provider.type: "bitwarden" (see deploy/goatwarden.example.yaml)
+
+# 3. Export BITWARDEN_CLIENT_ID, BITWARDEN_CLIENT_SECRET, BITWARDEN_MASTER_PASSWORD (or use file: refs)
+#    and start Goatwarden
+docker compose -f deploy/docker-compose.vaultwarden.yml up -d --build goatwarden
+```
+
+### Connecting to Official Bitwarden Cloud or NodeWarden
+
+- **Bitwarden Cloud**: set `provider.bitwarden.base_url` to `"https://vault.bitwarden.com"` (US) or `"https://vault.bitwarden.eu"` (EU) — Identity and API hosts are resolved automatically (or set `identity_url` and `api_url` explicitly).
+- **NodeWarden (Cloudflare Workers)** or self-hosted Bitwarden/Vaultwarden: set `provider.bitwarden.base_url` to your server URL (e.g., `"https://vault.example.com"`). When connecting to an external server from Docker Compose, attach `goatwarden` to the `edge` network so it can initiate outbound HTTPS requests.
+
+### Security Best Practices
+
+- **Dedicated least-privilege account**: Create a dedicated Bitwarden/Vaultwarden account solely for Goatwarden and share only Agent-scoped secrets via read-only **Organization Collections** (rather than giving Goatwarden your personal vault credentials).
+- **Use Personal API Keys (`auth_mode: "api_key"`)**: Prefer `user.<uuid>` + `client_secret` so credentials can be rotated independently and bypass interactive 2FA.
+- **Keep credentials out of YAML**: Always reference `client_id`, `client_secret`, and `master_password` via `env:` or `file:` indirection.

@@ -1,0 +1,43 @@
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    ports:
+      - "127.0.0.1:${E2E_VAULTWARDEN_PORT:-18090}:80"
+    environment:
+      DOMAIN: http://127.0.0.1:${E2E_VAULTWARDEN_PORT:-18090}
+      I_REALLY_WANT_VOLATILE_STORAGE: "true"
+      SIGNUPS_ALLOWED: "true"
+      SIGNUPS_VERIFY: "false"
+      INVITATIONS_ALLOWED: "true"
+      LOG_LEVEL: "info"
+    networks:
+      - e2e-vw-net
+
+  goatwarden:
+    profiles: ["broker"]
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: goatwarden:e2e
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    ports:
+      - "127.0.0.1:${E2E_BROKER_PORT:-18091}:8080"
+    environment:
+      BITWARDEN_CLIENT_ID: ${E2E_BW_CLIENT_ID:-}
+      BITWARDEN_CLIENT_SECRET: ${E2E_BW_CLIENT_SECRET:-}
+      BITWARDEN_MASTER_PASSWORD: ${E2E_BW_MASTER_PASSWORD:-}
+    volumes:
+      - ${E2E_TMP_DIR:?run e2e/run_vaultwarden.sh}/goatwarden.yaml:/etc/goatwarden/goatwarden.yaml:ro
+      - ${E2E_TMP_DIR:?run e2e/run_vaultwarden.sh}/data:/data
+    depends_on:
+      - vaultwarden
+    networks:
+      - e2e-vw-net
+
+networks:
+  e2e-vw-net:
+    driver: bridge

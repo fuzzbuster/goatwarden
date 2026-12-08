@@ -55,7 +55,8 @@ approvers:
 # Secret Provider configuration. Only the Broker talks to the Secret Provider over
 # the internal Docker network; Agents only reference logical Namespaces (<namespace>/<KEY>).
 provider:
-  # Supported types: "infisical" (production) or "memory" (local development only).
+  # Supported types: "infisical", "bitwarden" (covers official Bitwarden, Vaultwarden,
+  # and NodeWarden), or "memory" (local development only).
   type: "infisical"
 
   # Infisical OSS Universal Auth credentials (Machine Identity with read-only access).
@@ -79,7 +80,37 @@ provider:
       environment: "prod"
       secret_path: "/billing"
 
-  # For local standalone development without Infisical, switch provider.type to "memory"
+  # Alternative: Bitwarden / Vaultwarden / NodeWarden Secret Provider (pure-Go native E2EE).
+  # Create a DEDICATED least-privilege account granted read-only Organization Collection access
+  # rather than reusing a personal vault. Inject credentials via env: or file: references.
+  #
+  # type: "bitwarden"
+  # bitwarden:
+  #   # Self-hosted Vaultwarden / NodeWarden / Bitwarden: single base_url (auto-resolves /identity and /api).
+  #   # Official Bitwarden Cloud: "https://vault.bitwarden.com" or "https://vault.bitwarden.eu"
+  #   # (or set explicit identity_url and api_url overrides).
+  #   base_url: "http://vaultwarden:80"
+  #   auth_mode: "api_key" # "api_key" (recommended, bypasses 2FA) or "password"
+  #   client_id: "env:BITWARDEN_CLIENT_ID"         # Personal API key: user.<uuid>
+  #   client_secret: "env:BITWARDEN_CLIENT_SECRET"
+  #   # email: "goatwarden-bot@example.com"        # Required for auth_mode: "password"; optional for "api_key"
+  #   master_password: "env:BITWARDEN_MASTER_PASSWORD"
+  #   timeout: 15s
+  # namespaces:
+  #   dev:
+  #     folder: "dev"                              # Folder name (or folder_id)
+  #     mode: "item"                               # Each item name -> key; Secure Note -> notes, Login -> password
+  #   prod/billing:
+  #     organization_id: "11111111-2222-3333-4444-555555555555"
+  #     collection: "prod-billing"                 # Organization Collection name (or collection_id)
+  #     mode: "item"
+  #     # field: "auto"                            # Optional: auto | password | username | notes | uri | field:<name>
+  #   prod/app:
+  #     folder: "prod"
+  #     item: "app-env"                            # Single item whose custom fields become <namespace>/<FIELD_NAME>
+  #     mode: "fields"
+
+  # For local standalone development without an external provider, switch provider.type to "memory"
   # and define static Namespace secrets below:
   # static:
   #   dev:

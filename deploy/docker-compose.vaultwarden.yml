@@ -1,0 +1,81 @@
+# Lightweight self-hosted deployment bundle for Goatwarden Broker, Vaultwarden, and Caddy.
+#
+# Network isolation:
+# - Only Caddy publishes external HTTP/HTTPS ports (80/443).
+# - Goatwarden Broker and Vaultwarden communicate strictly on the internal Docker network
+#   (internal: true) with zero host-exposed ports.
+# - No PostgreSQL or Redis containers are required; both services persist state via SQLite.
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.vaultwarden.yml up -d --build
+
+services:
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      GOATWARDEN_DOMAIN: ${GOATWARDEN_DOMAIN:-gw.example.com}
+      VAULTWARDEN_DOMAIN: ${VAULTWARDEN_DOMAIN:-vault.example.com}
+    volumes:
+      - ./Caddyfile.vaultwarden:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - vaultwarden
+    networks:
+      - edge
+      - internal
+
+  goatwarden:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: goatwarden:local
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    environment:
+      BITWARDEN_CLIENT_ID: ${BITWARDEN_CLIENT_ID:-}
+      BITWARDEN_CLIENT_SECRET: ${BITWARDEN_CLIENT_SECRET:-}
+      BITWARDEN_MASTER_PASSWORD: ${BITWARDEN_MASTER_PASSWORD:-}
+    volumes:
+      - ${GOATWARDEN_CONFIG:-./goatwarden.yaml}:/etc/goatwarden/goatwarden.yaml:ro
+      - goatwarden_data:/data
+    depends_on:
+      - vaultwarden
+    networks:
+      - internal
+      # Uncomment ONLY if you use outbound SaaS Notifiers (Telegram, Feishu, external Webhooks)
+      # or if Goatwarden connects to an external Bitwarden Cloud / NodeWarden instance:
+      # - edge
+
+  vaultwarden:
+    image: vaultwarden/server:latest
+    restart: unless-stopped
+    environment:
+      DOMAIN: https://${VAULTWARDEN_DOMAIN:-vault.example.com}
+      SIGNUPS_ALLOWED: ${VAULTWARDEN_SIGNUPS_ALLOWED:-false}
+    volumes:
+      - vaultwarden_data:/data
+    networks:
+      - internal
+
+networks:
+  edge:
+    driver: bridge
+  internal:
+    driver: bridge
+    internal: true
+
+volumes:
+  caddy_data:
+  caddy_config:
+  goatwarden_data:
+  vaultwarden_data:

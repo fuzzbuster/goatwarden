@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 ## Key Features
 
-- **Zero Secrets at Rest**: The Broker never stores or caches plaintext secret values in SQLite. Approved secrets are fetched just-in-time from the **Secret Provider** (Infisical OSS, with a narrow `SecretProvider` interface ready for Bitwarden) upon atomic redemption of a single-use (`one_shot`) or time-bounded reusable (`lease`) **Grant**.
+- **Zero Secrets at Rest**: The Broker never stores or caches plaintext secret values in SQLite. Approved secrets are fetched just-in-time from the **Secret Provider** (**Infisical OSS** or **Bitwarden / Vaultwarden / NodeWarden** via native pure-Go E2EE) upon atomic redemption of a single-use (`one_shot`) or time-bounded reusable (`lease`) **Grant**.
 - **Deny-First YAML Policy Engine & Static Risk Scorer**: Top-to-bottom first-match **Policy Rules** with default-deny fallback, matching Agent identity/tags, Secret Reference globs (`prod/*`, `prod/**`), execution mode (`cli` vs `api`), optional `command_regex`, `allow_lease` / `max_lease_ttl`, and `max_risk` thresholds backed by a deterministic static `argv` risk analyzer (`low` / `medium` / `high`).
 - **Reusable Lease Grants**: Approvers can issue scoped, time-bounded, use-limited **Lease Grants** (command-scoped by default, immediately revocable via Web UI, REST API, or CLI, automatically disabled for `high`-risk commands) so trusted workflows avoid repetitive approval prompts while recording per-use Audit Events.
 - **Interactive Two-Way IM Approvals & Standard Webhooks**: Supports **Standard Webhooks** (bidirectional signed delivery + `/v1/callbacks/webhook` with challenge verification & replay dedup), **Telegram Bot** (`polling` or `webhook` with inline approve/lease/deny buttons), and **Feishu Open Platform App** (official `larksuite/oapi-sdk-go/v3` WebSocket long connection or HTTP callback with interactive cards & cross-channel state sync), alongside one-way Notifiers.
@@ -22,7 +22,7 @@ flowchart LR
     Agent["Agent / goatwarden CLI"] -->|HTTPS Bearer Key| Caddy["Caddy TLS"]
     Approver["Human Approver (Web UI / Admin CLI)"] -->|HTTPS Session + CSRF / Bearer Token| Caddy
     Caddy -->|Internal Network| Broker["Goatwarden Broker (Echo + ent/SQLite)"]
-    Broker -->|Universal Auth JIT Fetch| Provider["Secret Provider (Infisical OSS)"]
+    Broker -->|JIT Fetch| Provider["Secret Provider (Infisical / Bitwarden / Vaultwarden / NodeWarden)"]
     Broker -.->|Async Alerts| Notifiers["Notifiers (Webhook / Telegram / Feishu)"]
 ```
 
@@ -214,7 +214,7 @@ See [deploy/goatwarden.example.yaml](deploy/goatwarden.example.yaml) for a full,
 - `database`: SQLite file path (WAL mode, `BEGIN IMMEDIATE`, versioned migrations)
 - `web`: `session_secret`, `cookie_secure`, `session_ttl`
 - `approvers`: Static Approver IDs and Bearer tokens (all secret fields support `env:VAR` and `file:/path`)
-- `provider`: `infisical` (Universal Auth + `namespaces` mapping) or `memory` (local dev)
+- `provider`: `infisical` (Universal Auth + `namespaces` mapping), `bitwarden` (native pure-Go E2EE for Bitwarden, Vaultwarden, and NodeWarden with folder/collection/item mapping), or `memory` (local dev)
 - `policy.rules`: First-match rules (`agents`, `agent_tags`, `secret_refs`, `modes`, `command_regex`, `max_risk`, `allow_lease`, `max_lease_ttl`, `effect`)
 - `notifiers`: Outbound alerts and bidirectional interactive channels (`timeout`, `lease_presets`, Standard `webhooks[]`, `webhook_callback`, `telegram` polling/webhook, `feishu` custom bot or App WebSocket/webhook)
 

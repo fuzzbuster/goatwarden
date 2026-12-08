@@ -74,6 +74,7 @@ type ApproverConfig struct {
 type ProviderConfig struct {
 	Type       string                     `yaml:"type"`
 	Infisical  InfisicalConfig            `yaml:"infisical"`
+	Bitwarden  BitwardenConfig            `yaml:"bitwarden"`
 	Namespaces map[string]NamespaceConfig `yaml:"namespaces"`
 	// Static holds optional namespace -> key -> value secrets for local development/testing.
 	Static map[string]map[string]string `yaml:"static"`
@@ -85,10 +86,36 @@ type InfisicalConfig struct {
 	ClientSecret string `yaml:"client_secret"`
 }
 
+// BitwardenConfig configures a Bitwarden-compatible Secret Provider (official
+// Bitwarden Cloud/self-hosted, Vaultwarden, or NodeWarden).
+type BitwardenConfig struct {
+	BaseURL        string        `yaml:"base_url"`
+	IdentityURL    string        `yaml:"identity_url"`
+	APIURL         string        `yaml:"api_url"`
+	AuthMode       string        `yaml:"auth_mode"`
+	ClientID       string        `yaml:"client_id"`
+	ClientSecret   string        `yaml:"client_secret"`
+	Email          string        `yaml:"email"`
+	MasterPassword string        `yaml:"master_password"`
+	Timeout        time.Duration `yaml:"timeout"`
+}
+
 type NamespaceConfig struct {
+	// Infisical-specific location fields.
 	WorkspaceID string `yaml:"workspace_id"`
 	Environment string `yaml:"environment"`
 	SecretPath  string `yaml:"secret_path"`
+
+	// Bitwarden / Vaultwarden / NodeWarden-specific scope and mapping fields.
+	Folder         string `yaml:"folder"`
+	FolderID       string `yaml:"folder_id"`
+	OrganizationID string `yaml:"organization_id"`
+	Collection     string `yaml:"collection"`
+	CollectionID   string `yaml:"collection_id"`
+	Item           string `yaml:"item"`
+	ItemID         string `yaml:"item_id"`
+	Mode           string `yaml:"mode"`
+	Field          string `yaml:"field"`
 }
 
 type PolicyConfig struct {
@@ -208,6 +235,15 @@ func (c *Config) resolveSecretRefs() error {
 	if c.Provider.Infisical.ClientSecret, err = resolveSecretValue(c.Provider.Infisical.ClientSecret, "provider.infisical.client_secret"); err != nil {
 		return err
 	}
+	if c.Provider.Bitwarden.ClientID, err = resolveSecretValue(c.Provider.Bitwarden.ClientID, "provider.bitwarden.client_id"); err != nil {
+		return err
+	}
+	if c.Provider.Bitwarden.ClientSecret, err = resolveSecretValue(c.Provider.Bitwarden.ClientSecret, "provider.bitwarden.client_secret"); err != nil {
+		return err
+	}
+	if c.Provider.Bitwarden.MasterPassword, err = resolveSecretValue(c.Provider.Bitwarden.MasterPassword, "provider.bitwarden.master_password"); err != nil {
+		return err
+	}
 	for i := range c.Notifiers.Webhooks {
 		if c.Notifiers.Webhooks[i].Secret, err = resolveSecretValue(c.Notifiers.Webhooks[i].Secret, fmt.Sprintf("notifiers.webhooks[%d].secret", i)); err != nil {
 			return err
@@ -318,9 +354,26 @@ func (c *Config) ApplyDefaults() {
 	} else {
 		c.Provider.Type = strings.ToLower(strings.TrimSpace(c.Provider.Type))
 	}
-	for name, ns := range c.Provider.Namespaces {
-		if strings.TrimSpace(ns.SecretPath) == "" {
-			ns.SecretPath = "/"
+	switch c.Provider.Type {
+	case "infisical":
+		for name, ns := range c.Provider.Namespaces {
+			if strings.TrimSpace(ns.SecretPath) == "" {
+				ns.SecretPath = "/"
+				c.Provider.Namespaces[name] = ns
+			}
+		}
+	case "bitwarden":
+		if strings.TrimSpace(c.Provider.Bitwarden.AuthMode) == "" {
+			c.Provider.Bitwarden.AuthMode = "api_key"
+		} else {
+			c.Provider.Bitwarden.AuthMode = strings.ToLower(strings.TrimSpace(c.Provider.Bitwarden.AuthMode))
+		}
+		for name, ns := range c.Provider.Namespaces {
+			if strings.TrimSpace(ns.Mode) == "" {
+				ns.Mode = "item"
+			} else {
+				ns.Mode = strings.ToLower(strings.TrimSpace(ns.Mode))
+			}
 			c.Provider.Namespaces[name] = ns
 		}
 	}
@@ -553,6 +606,9 @@ func (c *Config) validateProvider() error {
 			if err := provider.ValidateNamespaceName(name); err != nil {
 				return fmt.Errorf("provider.namespaces[%q]: %w", name, err)
 			}
+			if hasBitwardenNamespaceFields(ns) {
+				return fmt.Errorf("provider.namespaces[%q]: bitwarden namespace fields are not valid for infisical provider", name)
+			}
 			if id := strings.TrimSpace(ns.WorkspaceID); id == "" || id == "00000000-0000-0000-0000-000000000000" {
 				return fmt.Errorf("provider.namespaces[%q].workspace_id must be set to a non-example value", name)
 			}
@@ -564,7 +620,151 @@ func (c *Config) validateProvider() error {
 			}
 		}
 		return nil
+	case "bitwarden":
+		return c.validateBitwardenProvider()
 	default:
 		return fmt.Errorf("unsupported provider.type %q", c.Provider.Type)
 	}
+}
+
+func hasBitwardenNamespaceFields(ns NamespaceConfig) bool {
+	return strings.TrimSpace(ns.Folder) != "" ||
+		strings.TrimSpace(ns.FolderID) != "" ||
+		strings.TrimSpace(ns.OrganizationID) != "" ||
+		strings.TrimSpace(ns.Collection) != "" ||
+		strings.TrimSpace(ns.CollectionID) != "" ||
+		strings.TrimSpace(ns.Item) != "" ||
+		strings.TrimSpace(ns.ItemID) != "" ||
+		strings.TrimSpace(ns.Mode) != "" ||
+		strings.TrimSpace(ns.Field) != ""
+}
+
+func hasInfisicalNamespaceFields(ns NamespaceConfig) bool {
+	return strings.TrimSpace(ns.WorkspaceID) != "" ||
+		strings.TrimSpace(ns.Environment) != "" ||
+		strings.TrimSpace(ns.SecretPath) != ""
+}
+
+func (c *Config) validateBitwardenProvider() error {
+	bw := c.Provider.Bitwarden
+	baseURL := strings.TrimSpace(bw.BaseURL)
+	identityURL := strings.TrimSpace(bw.IdentityURL)
+	apiURL := strings.TrimSpace(bw.APIURL)
+
+	if baseURL == "" && (identityURL == "" || apiURL == "") {
+		return fmt.Errorf("provider.bitwarden requires base_url or both identity_url and api_url")
+	}
+	if baseURL != "" {
+		if err := validateHTTPURL(baseURL, "provider.bitwarden.base_url"); err != nil {
+			return err
+		}
+	}
+	if identityURL != "" {
+		if err := validateHTTPURL(identityURL, "provider.bitwarden.identity_url"); err != nil {
+			return err
+		}
+	}
+	if apiURL != "" {
+		if err := validateHTTPURL(apiURL, "provider.bitwarden.api_url"); err != nil {
+			return err
+		}
+	}
+	if bw.Timeout < 0 {
+		return fmt.Errorf("provider.bitwarden.timeout must not be negative")
+	}
+
+	authMode := strings.ToLower(strings.TrimSpace(bw.AuthMode))
+	if authMode == "" {
+		authMode = "api_key"
+	}
+	switch authMode {
+	case "api_key":
+		if id := strings.TrimSpace(bw.ClientID); id == "" || id == "replace-with-bitwarden-client-id" {
+			return fmt.Errorf("provider.bitwarden.client_id must be set to a non-example value when auth_mode is api_key")
+		}
+		if sec := strings.TrimSpace(bw.ClientSecret); sec == "" || sec == "replace-with-bitwarden-client-secret" {
+			return fmt.Errorf("provider.bitwarden.client_secret must be set to a non-example value when auth_mode is api_key")
+		}
+	case "password":
+		if strings.TrimSpace(bw.Email) == "" {
+			return fmt.Errorf("provider.bitwarden.email must not be empty when auth_mode is password")
+		}
+	default:
+		return fmt.Errorf("provider.bitwarden.auth_mode must be api_key or password, got %q", bw.AuthMode)
+	}
+
+	if mp := strings.TrimSpace(bw.MasterPassword); mp == "" || mp == "replace-with-bitwarden-master-password" {
+		return fmt.Errorf("provider.bitwarden.master_password must be set to a non-example value")
+	}
+
+	if len(c.Provider.Namespaces) == 0 {
+		return fmt.Errorf("provider.namespaces must define at least one namespace for bitwarden provider")
+	}
+	for name, ns := range c.Provider.Namespaces {
+		if err := provider.ValidateNamespaceName(name); err != nil {
+			return fmt.Errorf("provider.namespaces[%q]: %w", name, err)
+		}
+		if hasInfisicalNamespaceFields(ns) {
+			return fmt.Errorf("provider.namespaces[%q]: infisical namespace fields are not valid for bitwarden provider", name)
+		}
+		hasFolder := strings.TrimSpace(ns.Folder) != "" || strings.TrimSpace(ns.FolderID) != ""
+		if strings.TrimSpace(ns.Folder) != "" && strings.TrimSpace(ns.FolderID) != "" {
+			return fmt.Errorf("provider.namespaces[%q]: folder and folder_id are mutually exclusive", name)
+		}
+		hasCollection := strings.TrimSpace(ns.Collection) != "" || strings.TrimSpace(ns.CollectionID) != ""
+		if strings.TrimSpace(ns.Collection) != "" && strings.TrimSpace(ns.CollectionID) != "" {
+			return fmt.Errorf("provider.namespaces[%q]: collection and collection_id are mutually exclusive", name)
+		}
+		if hasFolder && hasCollection {
+			return fmt.Errorf("provider.namespaces[%q]: folder and collection scopes cannot be combined", name)
+		}
+		hasOrg := strings.TrimSpace(ns.OrganizationID) != ""
+		hasItem := strings.TrimSpace(ns.Item) != "" || strings.TrimSpace(ns.ItemID) != ""
+		if strings.TrimSpace(ns.Item) != "" && strings.TrimSpace(ns.ItemID) != "" {
+			return fmt.Errorf("provider.namespaces[%q]: item and item_id are mutually exclusive", name)
+		}
+		if !hasFolder && !hasCollection && !hasOrg && !hasItem {
+			return fmt.Errorf("provider.namespaces[%q]: requires at least one scope locator (folder/folder_id, collection/collection_id, organization_id, or item/item_id)", name)
+		}
+
+		mode := strings.ToLower(strings.TrimSpace(ns.Mode))
+		if mode == "" {
+			mode = "item"
+		}
+		switch mode {
+		case "item":
+			if err := validateBitwardenItemField(ns.Field); err != nil {
+				return fmt.Errorf("provider.namespaces[%q].field: %w", name, err)
+			}
+		case "fields":
+			if !hasItem {
+				return fmt.Errorf("provider.namespaces[%q]: mode \"fields\" requires item or item_id", name)
+			}
+			if strings.TrimSpace(ns.Field) != "" {
+				return fmt.Errorf("provider.namespaces[%q]: field is only supported when mode is \"item\"", name)
+			}
+		default:
+			return fmt.Errorf("provider.namespaces[%q].mode must be item or fields, got %q", name, ns.Mode)
+		}
+	}
+	return nil
+}
+
+func validateBitwardenItemField(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "auto", "password", "username", "notes", "uri":
+		return nil
+	}
+	if strings.HasPrefix(lower, "field:") {
+		if strings.TrimSpace(trimmed[len("field:"):]) == "" {
+			return fmt.Errorf("field: prefix requires a custom field name")
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported value %q (expected auto, password, username, notes, uri, or field:<name>)", raw)
 }

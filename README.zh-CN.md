@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **零明文落盘（Zero Secrets at Rest）**：Broker 绝不在 SQLite 数据库中存储或缓存任何明文密钥。审批通过后签发一次性（`one_shot`）或时间窗口可复用（`lease`）**Grant**，仅在 Agent 原子兑换时才向 **Secret Provider**（Infisical OSS，窄接口 `SecretProvider` 随时可扩展）实时拉取。
+- **零明文落盘（Zero Secrets at Rest）**：Broker 绝不在 SQLite 数据库中存储或缓存任何明文密钥。审批通过后签发一次性（`one_shot`）或时间窗口可复用（`lease`）**Grant**，仅在 Agent 原子兑换时才向 **Secret Provider**（支持 **Infisical OSS** 以及原生纯 Go 端到端加密接入的 **Bitwarden / Vaultwarden / NodeWarden**）实时拉取。
 - **默认拒绝（Deny-First）策略引擎与静态风险评估**：首条匹配 **Policy Rule**，支持 Agent 身份/标签、Secret Reference 通配符、`modes`、`command_regex`、`allow_lease` / `max_lease_ttl` 与 `max_risk` 风险阈值控制；内置确定性 `argv` 静态风险分析器（`low` / `medium` / `high`），自动拦截或升级高危外泄命令并禁止高风险请求发放 Lease。
 - **可复用 Lease 授权**：审批人可按命令范围、TTL 和最大使用次数签发 **Lease Grant**（支持 Web UI、CLI、REST 与 IM 一键撤销），减少高频合法任务重复打扰，每次复用均记录独立审计事件。
 - **双向交互式 IM 审批与 Standard Webhooks**：支持 **Standard Webhooks**（双向签名 + `/v1/callbacks/webhook` 握手验证与防重放）、**Telegram Bot**（`polling` / `webhook` 内联按钮审批）与 **飞书开放平台应用**（官方 `larksuite/oapi-sdk-go/v3` WebSocket 长连接或 HTTP 回调卡片 + 跨端状态自动同步），并兼容单向 Notifier。
@@ -22,7 +22,7 @@ flowchart LR
     Agent["Agent / goatwarden CLI"] -->|HTTPS Bearer Key| Caddy["Caddy TLS"]
     Approver["审批人 (Web UI / Admin CLI)"] -->|HTTPS Session + CSRF / Bearer Token| Caddy
     Caddy -->|Docker 内网| Broker["Goatwarden Broker (Echo + ent/SQLite)"]
-    Broker -->|Universal Auth 实时拉取| Provider["Secret Provider (Infisical OSS)"]
+    Broker -->|实时拉取| Provider["Secret Provider (Infisical / Bitwarden / Vaultwarden / NodeWarden)"]
     Broker -.->|异步告警| Notifiers["Notifiers (Webhook / Telegram / 飞书)"]
 ```
 
@@ -214,7 +214,7 @@ export GOATWARDEN_TOKEN="<AGENT_API_KEY>"
 - `database`：SQLite 数据库路径（自动启用 WAL 模式、`BEGIN IMMEDIATE` 写锁与版本化迁移）
 - `web`：`session_secret`、`cookie_secure`、`session_ttl`
 - `approvers`：审批人 ID 与 Bearer Token 列表（所有密钥字段支持 `env:VAR` 和 `file:/path` 间接引用）
-- `provider`：`infisical`（Universal Auth + `namespaces` 逻辑映射）或 `memory`（仅限本地开发）
+- `provider`：`infisical`（Universal Auth + `namespaces` 逻辑映射）、`bitwarden`（纯 Go 原生 E2EE，统一兼容官方 Bitwarden、Vaultwarden 与 NodeWarden，支持 Folder / Collection / Item 映射）或 `memory`（仅限本地开发）
 - `policy.rules`：首条匹配策略规则（`agents`、`agent_tags`、`secret_refs`、`modes`、`command_regex`、`max_risk`、`allow_lease`、`max_lease_ttl`、`effect`）
 - `notifiers`：单向通知与双向交互审批通道（`timeout`、`lease_presets`、Standard `webhooks[]`、`webhook_callback`、`telegram` 轮询/回调、`feishu` 自定义机器人或应用 WebSocket/回调）
 

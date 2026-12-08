@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/goatwarden/goatwarden/internal/config"
 	"github.com/goatwarden/goatwarden/internal/imchannel"
 	"github.com/goatwarden/goatwarden/internal/provider"
+	"github.com/goatwarden/goatwarden/internal/provider/bitwarden"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/goatwarden/goatwarden/internal/store/entstore"
 	"github.com/goatwarden/goatwarden/internal/webui"
@@ -59,9 +61,12 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 	defer func() { _ = st.Close() }()
 
 	clk := clock.RealClock{}
-	srv, bgStarter, err := buildServerWithBackground(cfg, st, clk, logger)
+	srv, bgStarter, cleanup, err := buildServerWithLifecycle(cfg, st, clk, logger)
 	if err != nil {
 		return err
+	}
+	if cleanup != nil {
+		defer cleanup()
 	}
 
 	srv.Service().StartExpiryLoop(ctx, time.Second)
@@ -99,24 +104,31 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 // Echo REST API Server, wires interactive IM channels/callbacks, and mounts
 // the embedded HTMX Web UI.
 func BuildServer(cfg *config.Config, st store.Store, clk clock.Clock, logger *slog.Logger) (*api.Server, error) {
-	srv, _, err := buildServerWithBackground(cfg, st, clk, logger)
+	srv, _, _, err := buildServerWithLifecycle(cfg, st, clk, logger)
 	return srv, err
 }
 
-func buildServerWithBackground(
+func buildServerWithLifecycle(
 	cfg *config.Config,
 	st store.Store,
 	clk clock.Clock,
 	logger *slog.Logger,
-) (*api.Server, func(context.Context), error) {
+) (*api.Server, func(context.Context), func(), error) {
 	secretProvider, err := BuildSecretProvider(cfg.Provider, clk)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	var cleanup func()
+	if closer, ok := secretProvider.(io.Closer); ok {
+		cleanup = func() { _ = closer.Close() }
 	}
 
 	policyEngine, err := cfg.Policy.BuildEngine()
 	if err != nil {
-		return nil, nil, err
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, nil, nil, err
 	}
 
 	svc, err := broker.New(broker.Options{
@@ -138,17 +150,26 @@ func buildServerWithBackground(
 		RequestRateLimitBurst:     cfg.Server.RequestRateLimitBurst,
 	})
 	if err != nil {
-		return nil, nil, err
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, nil, nil, err
 	}
 
 	srv, err := api.New(svc, api.Options{Logger: logger})
 	if err != nil {
-		return nil, nil, err
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, nil, nil, err
 	}
 
 	pendingNotifier, bgStarter, err := buildNotifiersAndIMChannels(cfg.Notifiers, cfg.Server.ExternalURL, svc, srv, st, clk, logger)
 	if err != nil {
-		return nil, nil, err
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, nil, nil, err
 	}
 	if pendingNotifier != nil {
 		svc.SetNotifier(pendingNotifier)
@@ -163,10 +184,13 @@ func buildServerWithBackground(
 		LoginRateLimitBurst:     cfg.Server.LoginRateLimitBurst,
 		Logger:                  logger,
 	}); err != nil {
-		return nil, nil, err
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, nil, nil, err
 	}
 
-	return srv, bgStarter, nil
+	return srv, bgStarter, cleanup, nil
 }
 
 func buildNotifiersAndIMChannels(
@@ -345,6 +369,34 @@ func BuildSecretProvider(cfg config.ProviderConfig, clk clock.Clock) (provider.S
 			ClientSecret: cfg.Infisical.ClientSecret,
 			Namespaces:   namespaces,
 			Clock:        clk,
+		})
+	case "bitwarden":
+		namespaces := make(map[string]bitwarden.NamespaceConfig, len(cfg.Namespaces))
+		for name, ns := range cfg.Namespaces {
+			namespaces[name] = bitwarden.NamespaceConfig{
+				Folder:         ns.Folder,
+				FolderID:       ns.FolderID,
+				OrganizationID: ns.OrganizationID,
+				Collection:     ns.Collection,
+				CollectionID:   ns.CollectionID,
+				Item:           ns.Item,
+				ItemID:         ns.ItemID,
+				Mode:           ns.Mode,
+				Field:          ns.Field,
+			}
+		}
+		return bitwarden.New(bitwarden.Options{
+			BaseURL:        cfg.Bitwarden.BaseURL,
+			IdentityURL:    cfg.Bitwarden.IdentityURL,
+			APIURL:         cfg.Bitwarden.APIURL,
+			AuthMode:       cfg.Bitwarden.AuthMode,
+			ClientID:       cfg.Bitwarden.ClientID,
+			ClientSecret:   cfg.Bitwarden.ClientSecret,
+			Email:          cfg.Bitwarden.Email,
+			MasterPassword: cfg.Bitwarden.MasterPassword,
+			Namespaces:     namespaces,
+			Clock:          clk,
+			Timeout:        cfg.Bitwarden.Timeout,
 		})
 	default:
 		return nil, fmt.Errorf("unsupported secret provider type %q", cfg.Type)
