@@ -177,6 +177,13 @@ func TestStandardWebhookOutboundAndInboundCallbackVerification(t *testing.T) {
 	if okRec.Code != http.StatusOK {
 		t.Fatalf("signed standard webhook callback expected 200, got %d: %s", okRec.Code, okRec.Body.String())
 	}
+	var cbBody map[string]any
+	if err := json.Unmarshal(okRec.Body.Bytes(), &cbBody); err != nil {
+		t.Fatalf("unmarshal callback response: %v", err)
+	}
+	if cbBody["authorized"] != true || cbBody["applied"] != true {
+		t.Fatalf("expected snake_case authorized/applied=true in callback response, got %s", okRec.Body.String())
+	}
 
 	updated, _ := svc.GetApproval(ctx, req.ID)
 	if updated.Status != "approved" || updated.Grant == nil || updated.Grant.Mode != "lease" {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -295,6 +296,10 @@ func mcpToolDefinitions() []mcpToolDefinition {
 						"minItems":    1,
 						"description": "Structured executable argv array (e.g., [\"psql\", \"-h\", \"db.internal\", \"-c\", \"SELECT 1\"]). Avoid shell wrappers like sh -c or env dumpers.",
 					},
+					"working_dir": map[string]any{
+						"type":        "string",
+						"description": "Optional working directory for resolving relative env_files and executing the child command.",
+					},
 					"reason": map[string]any{
 						"type":        "string",
 						"description": "Human-readable justification shown to Approvers.",
@@ -448,6 +453,7 @@ func (s *mcpServer) callRunCommand(ctx context.Context, rawArgs json.RawMessage)
 		Secrets        []string `json:"secrets"`
 		EnvFiles       []string `json:"env_files"`
 		Command        []string `json:"command"`
+		WorkingDir     string   `json:"working_dir"`
 		Reason         string   `json:"reason"`
 		TimeoutSeconds int      `json:"timeout_seconds"`
 		MaxOutputBytes int      `json:"max_output_bytes"`
@@ -466,11 +472,36 @@ func (s *mcpServer) callRunCommand(ctx context.Context, rawArgs json.RawMessage)
 		}, true)
 	}
 
-	plan, err := buildEnvPlan(args.EnvFiles, args.Secrets)
+	workingDir := strings.TrimSpace(args.WorkingDir)
+	if workingDir != "" {
+		info, statErr := os.Stat(workingDir)
+		if statErr != nil || !info.IsDir() {
+			return newMCPToolResult(map[string]any{
+				"error_code": "invalid_arguments",
+				"message":    fmt.Sprintf("working_dir %q must be an existing directory", workingDir),
+				"guidance":   "Pass an existing directory path in working_dir or omit it to use the server's current working directory.",
+			}, true)
+		}
+	}
+
+	resolvedEnvFiles := make([]string, len(args.EnvFiles))
+	for i, ef := range args.EnvFiles {
+		if workingDir != "" && ef != "" && !filepath.IsAbs(ef) {
+			resolvedEnvFiles[i] = filepath.Join(workingDir, ef)
+		} else {
+			resolvedEnvFiles[i] = ef
+		}
+	}
+
+	plan, err := buildEnvPlan(resolvedEnvFiles, args.Secrets)
 	if err != nil {
+		msg := err.Error()
+		if errors.Is(err, errNoSecretRefs) {
+			msg = "at least one Secret Reference is required via secrets or env_files"
+		}
 		return newMCPToolResult(map[string]any{
 			"error_code": "invalid_arguments",
-			"message":    err.Error(),
+			"message":    msg,
 			"guidance":   "Provide at least one Secret Reference via secrets (e.g. [\"prod/DB_PASS\"]) or env_files.",
 		}, true)
 	}
@@ -549,7 +580,7 @@ func (s *mcpServer) callRunCommand(ctx context.Context, rawArgs json.RawMessage)
 					"risk_level":   ar.RiskLevel,
 					"risk_reasons": ar.RiskReasons,
 					"message":      exitErr.Msg,
-					"guidance":     "No Approver decided within timeout_seconds. You can inspect status via goatwarden_check_request or retry with a clearer reason.",
+					"guidance":     "No Approver decided within timeout_seconds and the request TTL elapsed. Call goatwarden_check_request to confirm final status, or resubmit with a clearer reason or longer timeout_seconds when an Approver is available.",
 				}, true)
 			}
 			return newMCPToolResult(map[string]any{
@@ -595,8 +626,9 @@ func (s *mcpServer) callRunCommand(ctx context.Context, rawArgs json.RawMessage)
 
 	stdoutBuf := &cappedBuffer{limit: maxOut}
 	stderrBuf := &cappedBuffer{limit: maxOut}
-	exitCode, durationMS, startErr := runChildProcess(
+	exitCode, durationMS, startErr := runChildProcessWithDir(
 		ctx,
+		workingDir,
 		args.Command,
 		childEnv,
 		bytes.NewReader(nil),

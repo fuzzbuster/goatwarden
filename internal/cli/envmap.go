@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -11,6 +12,8 @@ import (
 )
 
 const gwTemplatePrefix = "gw://"
+
+var errNoSecretRefs = errors.New("at least one Secret Reference is required via -s or --env-file")
 
 type envMapping struct {
 	envName   string
@@ -86,7 +89,7 @@ func buildEnvPlan(envFiles []string, secretSpecs []string) (*envPlan, error) {
 	}
 
 	if len(plan.secretRefs) == 0 {
-		return nil, fmt.Errorf("at least one Secret Reference is required via -s or --env-file")
+		return nil, errNoSecretRefs
 	}
 	return plan, nil
 }

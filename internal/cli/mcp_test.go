@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -295,5 +297,51 @@ func TestCLIMCPServerStdioProtocolToolsScrubbingAndStructuredErrors(t *testing.T
 	})
 	if !timeoutRes.IsError || (timeoutRes.StructuredContent["error_code"] != "approval_timeout" && timeoutRes.StructuredContent["error_code"] != "request_expired") {
 		t.Fatalf("expected structured timeout/expired error, got: %s", rawTimeout)
+	}
+
+	// 8. MCP working_dir resolves relative env_files and relative executable path, and rejects invalid dir.
+	workDir := t.TempDir()
+	envFile := filepath.Join(workDir, ".env.gw")
+	if err := os.WriteFile(envFile, []byte("APP_MODE=from-workdir\nMY_REDIS=gw://dev/REDIS_URL\n"), 0o600); err != nil {
+		t.Fatalf("write env file: %v", err)
+	}
+	scriptPath := filepath.Join(workDir, "check.sh")
+	scriptBody := "#!/bin/sh\nprintf 'PWD=%s MODE=%s REDIS=%s\\n' \"$(pwd)\" \"$APP_MODE\" \"$MY_REDIS\"\n"
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	wdRes, rawWD := callTool(14, "goatwarden_run_command", map[string]any{
+		"env_files":   []string{".env.gw"},
+		"command":     []string{"./check.sh"},
+		"working_dir": workDir,
+		"reason":      "verify working_dir resolution",
+	})
+	if wdRes.IsError {
+		t.Fatalf("expected working_dir MCP run to succeed, got: %s", rawWD)
+	}
+	wdStdout, _ := wdRes.StructuredContent["stdout"].(string)
+	if !strings.Contains(wdStdout, "MODE=from-workdir") || !strings.Contains(wdStdout, "REDIS=[REDACTED]") {
+		t.Fatalf("unexpected working_dir stdout: %q", wdStdout)
+	}
+	if strings.Contains(rawWD, "redis://secret-dev-password@127.0.0.1:6379/0") {
+		t.Fatalf("working_dir MCP run leaked secret: %s", rawWD)
+	}
+
+	badWDRes, rawBadWD := callTool(15, "goatwarden_run_command", map[string]any{
+		"secrets":     []string{"dev/REDIS_URL"},
+		"command":     []string{"true"},
+		"working_dir": filepath.Join(workDir, "does-not-exist"),
+	})
+	if !badWDRes.IsError || badWDRes.StructuredContent["error_code"] != "invalid_arguments" {
+		t.Fatalf("expected invalid_arguments for nonexistent working_dir, got: %s", rawBadWD)
+	}
+
+	// 9. Missing secrets message uses MCP parameter names (not CLI flags).
+	noSecRes, rawNoSec := callTool(16, "goatwarden_run_command", map[string]any{
+		"command": []string{"true"},
+	})
+	noSecMsg, _ := noSecRes.StructuredContent["message"].(string)
+	if !noSecRes.IsError || strings.Contains(noSecMsg, "-s") || strings.Contains(noSecMsg, "--env-file") {
+		t.Fatalf("expected MCP-native missing secrets message, got: %s", rawNoSec)
 	}
 }

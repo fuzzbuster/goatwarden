@@ -85,6 +85,24 @@ var (
 	}
 )
 
+// IsInterpreterExecutable reports whether execName (or its basename) is a
+// general-purpose shell or scripting interpreter (e.g., python3, node, sh).
+// Leases derived from interpreter commands should bind tightly rather than
+// granting broad access to the entire interpreter binary.
+func IsInterpreterExecutable(execName string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(execName)))
+	if base == "" {
+		return false
+	}
+	if _, ok := inlineInterpreters[base]; ok {
+		return true
+	}
+	if _, ok := shellExecutables[base]; ok {
+		return true
+	}
+	return false
+}
+
 // Analyze statically inspects an Access Request's execution mode and structured
 // argv (or API action) to surface potential credential-exfiltration patterns.
 func Analyze(mode string, command []string, action string) Assessment {

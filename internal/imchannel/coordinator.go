@@ -82,11 +82,11 @@ type Action struct {
 
 // ActionOutcome summarizes the result of processing an IM interactive callback.
 type ActionOutcome struct {
-	Authorized bool
-	Applied    bool
-	Conflict   bool
-	Message    string
-	View       *broker.AccessRequestView
+	Authorized bool                      `json:"authorized"`
+	Applied    bool                      `json:"applied"`
+	Conflict   bool                      `json:"conflict"`
+	Message    string                    `json:"message"`
+	View       *broker.AccessRequestView `json:"view,omitempty"`
 }
 
 // Channel is implemented by interactive IM adapters (Telegram, Feishu App Bot, etc.).

@@ -3,22 +3,26 @@
 
 import base64
 import hashlib
+import hmac
 import http.cookiejar
 import json
 import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.environ.get("E2E_TMP_DIR", os.path.join(SCRIPT_DIR, ".tmp"))
 BIN = os.environ.get("E2E_GOATWARDEN_BIN", os.path.join(TMP_DIR, "goatwarden"))
 BROKER_URL = os.environ.get("E2E_BROKER_URL", "http://127.0.0.1:18081").rstrip("/")
 APPROVER_TOKEN = os.environ.get("E2E_APPROVER_TOKEN", "e2e-approver-token-0123456789abcdef")
+WEBHOOK_SECRET = os.environ.get("E2E_WEBHOOK_SECRET", "e2e-webhook-hmac-secret-0123456789")
 WEBHOOK_LOG = os.environ.get("E2E_WEBHOOK_LOG", os.path.join(TMP_DIR, "webhooks.jsonl"))
 DATA_DIR = os.path.join(TMP_DIR, "data")
 STATE_FILE = os.path.join(TMP_DIR, "infisical_state.json")
@@ -89,16 +93,62 @@ def assert_no_secret_leak(text, secret_names=None):
                 raise AssertionError(f"SECRET LEAK DETECTED ({name} / {kind}) in output")
 
 
-def wait_for_webhook(start_count=0, timeout=15):
+def wait_for_webhook(start_count=0, timeout=15, event=None, request_id=None, reason=None):
     deadline = time.time() + timeout
     while time.time() < deadline:
         if os.path.exists(WEBHOOK_LOG):
             with open(WEBHOOK_LOG, "r", encoding="utf-8") as f:
                 lines = [l.strip() for l in f if l.strip()]
-            if len(lines) > start_count:
-                return json.loads(lines[-1])
-        time.sleep(0.25)
-    raise AssertionError("Timed out waiting for webhook delivery")
+            for line in lines[start_count:]:
+                rec = json.loads(line)
+                if event and rec.get("event") != event:
+                    continue
+                payload = rec.get("payload", {})
+                if request_id and payload.get("request_id") != request_id:
+                    continue
+                if reason and payload.get("reason") != reason:
+                    continue
+                return rec
+        time.sleep(0.2)
+    raise AssertionError(f"Timed out waiting for webhook delivery (event={event}, request_id={request_id}, reason={reason})")
+
+
+def webhook_log_count():
+    if not os.path.exists(WEBHOOK_LOG):
+        return 0
+    with open(WEBHOOK_LOG, "r", encoding="utf-8") as f:
+        return len([l for l in f if l.strip()])
+
+
+def post_standard_webhook_callback(payload_dict, msg_id=None, bad_sig=False, challenge=None):
+    headers = {"Content-Type": "application/json"}
+    if challenge is not None:
+        headers["webhook-challenge"] = challenge
+        body = b""
+    else:
+        body = json.dumps(payload_dict).encode("utf-8")
+        msg_id = msg_id or ("cb_" + str(uuid.uuid4()))
+        ts = str(int(time.time()))
+        key = base64.b64decode(WEBHOOK_SECRET[len("whsec_"):]) if WEBHOOK_SECRET.startswith("whsec_") else WEBHOOK_SECRET.encode("utf-8")
+        signed = f"{msg_id}.{ts}.".encode("utf-8") + body
+        sig = "v1," + base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode("ascii")
+        if bad_sig:
+            sig = "v1," + base64.b64encode(b"invalid-signature-bytes-000000000").decode("ascii")
+        headers["webhook-id"] = msg_id
+        headers["webhook-timestamp"] = ts
+        headers["webhook-signature"] = sig
+    req = urllib.request.Request(BROKER_URL + "/v1/callbacks/webhook", data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, dict(resp.headers), json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = {"raw": raw}
+        return e.code, dict(e.headers), parsed
 
 
 def main():
@@ -232,9 +282,10 @@ def main():
     )
 
     try:
-        wh = wait_for_webhook(start_count=existing_webhooks, timeout=15)
+        wh = wait_for_webhook(start_count=existing_webhooks, timeout=15, event="access_request.pending", reason="E2E real billing verification")
         check(wh["event"] == "access_request.pending", f"Webhook event={wh['event']}")
         check(wh["signature_valid"] is True, "Webhook HMAC-SHA256 signature verified valid")
+        check(wh["standard_webhook_valid"] is True, "Webhook Standard Webhooks v1 signature verified valid")
         check(wh["source_header"] == "goatwarden-e2e-broker", "Webhook custom header verified")
         req_id = wh["payload"]["request_id"]
         approval_url = wh["payload"]["approval_url"]
@@ -332,7 +383,249 @@ def main():
     check("grant.redeemed" in audit_html and "request.approved" in audit_html, "Web UI /audit renders recorded events")
     assert_no_secret_leak(audit_html)
 
-    print("\n=== 10. Zero Secrets at Rest in SQLite Files & Broker Logs ===")
+    # Shared low-risk helper script for v2 suites
+    helper_script = os.path.join(TMP_DIR, "e2e_helper.py")
+    with open(helper_script, "w", encoding="utf-8") as hf:
+        hf.write(
+            "import base64, hashlib, os, sys, urllib.parse\n"
+            "for var in sys.argv[1:]:\n"
+            "    v = os.environ[var]\n"
+            "    print(f'HASH_{var}=' + hashlib.sha256(v.encode()).hexdigest())\n"
+            "    print(f'RAW_{var}=' + v)\n"
+            "    print(f'URL_{var}=' + urllib.parse.quote(v, safe=''))\n"
+            "    print(f'B64_{var}=' + base64.b64encode(v.encode()).decode())\n"
+            "print(f'HAS_GW_TOKEN={\"GOATWARDEN_TOKEN\" in os.environ}')\n"
+        )
+
+    print("\n=== 10. Risk Scorer & max_risk Escalation (dev-strict agent) ===")
+    strict_res = run_cli(
+        ["admin", "agents", "create", "--name", f"e2e-strict-{int(time.time())}", "--tag", "dev-strict", "--json"],
+        {"GOATWARDEN_APPROVER_TOKEN": APPROVER_TOKEN},
+    )
+    check(strict_res.returncode == 0, "Created dev-strict agent for max_risk escalation test")
+    strict_agent = json.loads(strict_res.stdout)
+    strict_key = strict_agent["api_key"]
+    try:
+        r_low = run_cli(
+            ["run", "-s", "dev/DEV_API_KEY", "-r", "Low-risk script", "--", "python3", helper_script, "DEV_API_KEY"],
+            {"GOATWARDEN_TOKEN": strict_key},
+        )
+        check(r_low.returncode == 0 and f"HASH_DEV_API_KEY={sha256_hex(SECRETS['DEV_API_KEY'])}" in r_low.stdout, "Low-risk script auto-approved under max_risk=low")
+        assert_no_secret_leak(r_low.stdout + "\n" + r_low.stderr)
+
+        r_esc = run_cli(
+            ["run", "-s", "dev/DEV_API_KEY", "--timeout", "2s", "-r", "Medium-risk escalation", "--", "python3", "-c", "print('inline')"],
+            {"GOATWARDEN_TOKEN": strict_key},
+        )
+        check(r_esc.returncode == 124 and "risk=medium" in r_esc.stderr, f"Medium-risk python3 -c escalated to approval & timed out (exit={r_esc.returncode})")
+    finally:
+        run_cli(["admin", "agents", "revoke", strict_agent["id"]], {"GOATWARDEN_APPROVER_TOKEN": APPROVER_TOKEN})
+
+    print("\n=== 11. Reusable Lease Grants, Interpreter Scope, Risk Boundary & CLI/Web UI Revocation ===")
+    lease_proc = subprocess.Popen(
+        [BIN, "run", "-s", "prod/STRIPE_API_KEY", "-r", "E2E Lease batch 1", "--", "python3", helper_script, "STRIPE_API_KEY"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        lease_req_id = None
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            r_pend = run_cli(["approve", "list", "--json"], {"GOATWARDEN_APPROVER_TOKEN": APPROVER_TOKEN})
+            for item in json.loads(r_pend.stdout).get("approvals", []):
+                if item.get("reason") == "E2E Lease batch 1":
+                    lease_req_id = item["id"]
+                    break
+            if lease_req_id:
+                break
+            time.sleep(0.2)
+        check(lease_req_id is not None, f"Found pending lease candidate via CLI approve list: {lease_req_id}")
+
+        r_show = run_cli(["approve", "show", lease_req_id], {"GOATWARDEN_APPROVER_TOKEN": APPROVER_TOKEN})
+        check(r_show.returncode == 0 and "Risk:" in r_show.stdout and "LOW" in r_show.stdout, "CLI approve show displays risk assessment")
+
+        r_allow = run_cli(
+            ["approve", "allow", lease_req_id, "--lease", "10m", "--max-uses", "2", "--note", "E2E lease window", "--json"],
+            {"GOATWARDEN_APPROVER_TOKEN": APPROVER_TOKEN},
+        )
+        check(r_allow.returncode == 0, f"CLI approve allow --lease succeeded (stderr={r_allow.stderr.strip()})")
+        approved_lease_view = json.loads(r_allow.stdout)
+        lease_scope = approved_lease_view["grant"]["scope_command_pattern"]
+        check(lease_scope.startswith("exact:python3 "), f"Interpreter Lease defaulted to tight exact: scope ({lease_scope})")
+
+        l_out, l_err = lease_proc.communicate(timeout=15)
+        check(lease_proc.returncode == 0 and f"HASH_STRIPE_API_KEY={sha256_hex(SECRETS['STRIPE_API_KEY'])}" in l_out, "Initial SSE Lease run succeeded with real STRIPE_API_KEY")
+        assert_no_secret_leak(l_out + "\n" + l_err)
+    finally:
+        if lease_proc.poll() is None:
+            lease_proc.kill()
+
+    # Second identical run reuses active Lease without approval
+    r_reuse = run_cli(
+        ["run", "-s", "prod/STRIPE_API_KEY", "-r", "E2E Lease batch 2", "--timeout", "3s", "--", "python3", helper_script, "STRIPE_API_KEY"],
+        {"GOATWARDEN_TOKEN": agent_key},
+    )
+    check(r_reuse.returncode == 0 and "approved via active lease" in r_reuse.stderr, "Second identical run auto-reused active Lease via CLI")
+    assert_no_secret_leak(r_reuse.stdout + "\n" + r_reuse.stderr)
+
+    # Third run exceeds max_uses=2 -> falls back to pending approval
+    r_exhaust = run_cli(
+        ["run", "-s", "prod/STRIPE_API_KEY", "-r", "E2E Lease exhausted", "--timeout", "2s", "--", "python3", helper_script, "STRIPE_API_KEY"],
+        {"GOATWARDEN_TOKEN": agent_key},
+    )
+    check(r_exhaust.returncode == 124, "Third run after max_uses=2 exhaustion required fresh approval")
+
+    # Medium-risk inline python3 -c must NOT reuse even an explicitly broad cmd:python3 low-risk Lease
+    broad_proc = subprocess.Popen(
+        [BIN, "run", "-s", "prod/STRIPE_API_KEY", "-r", "E2E Broad Lease", "--", "python3", helper_script, "STRIPE_API_KEY"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    broad_lease_id = None
+    try:
+        broad_req_id = None
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            r_pend = run_cli(["approve", "list", "--json"], {"GOATWARDEN_APPROVER_TOKEN": APPROVER_TOKEN})
+            for item in json.loads(r_pend.stdout).get("approvals", []):
+                if item.get("reason") == "E2E Broad Lease":
+                    broad_req_id = item["id"]
+                    break
+            if broad_req_id:
+                break
+            time.sleep(0.2)
+        check(broad_req_id is not None, "Created broad-scope low-risk lease candidate")
+        r_broad_allow = run_cli(
+            ["approve", "allow", broad_req_id, "--lease", "10m", "--max-uses", "5", "--scope", "cmd:python3", "--json"],
+            {"GOATWARDEN_APPROVER_TOKEN": APPROVER_TOKEN},
+        )
+        check(r_broad_allow.returncode == 0, "Approved explicit cmd:python3 low-risk lease")
+        broad_lease_id = json.loads(r_broad_allow.stdout)["grant"]["id"]
+        broad_proc.communicate(timeout=15)
+        check(broad_proc.returncode == 0, "Broad lease initial run succeeded")
+
+        r_med_block = run_cli(
+            ["run", "-s", "prod/STRIPE_API_KEY", "-r", "Medium risk no escalation", "--timeout", "2s", "--", "python3", "-c", "print('NO_ESCALATE')"],
+            {"GOATWARDEN_TOKEN": agent_key},
+        )
+        check(r_med_block.returncode == 124 and "NO_ESCALATE" not in r_med_block.stdout, "Medium-risk inline command blocked from reusing low-risk cmd:python3 Lease")
+
+        leases_html = opener.open(BROKER_URL + "/leases", timeout=10).read().decode("utf-8")
+        check(broad_lease_id in leases_html, "Web UI /leases displays active Lease")
+        r_rev_lease = run_cli(["admin", "leases", "revoke", broad_lease_id], {"GOATWARDEN_APPROVER_TOKEN": APPROVER_TOKEN})
+        check(r_rev_lease.returncode == 0, f"Revoked active Lease {broad_lease_id} via CLI admin leases revoke")
+    finally:
+        if broad_proc.poll() is None:
+            broad_proc.kill()
+
+    print("\n=== 12. Bidirectional Standard Webhooks Callback & Replay Protection ===")
+    ch_status, ch_headers, _ = post_standard_webhook_callback(None, challenge="e2e_challenge_token")
+    ch_resp = ch_headers.get("Webhook-Challenge-Response") or ch_headers.get("webhook-challenge-response")
+    check(ch_status == 200 and bool(ch_resp), "Standard Webhooks endpoint challenge verification succeeded")
+
+    wh_before = webhook_log_count()
+    cb_proc = subprocess.Popen(
+        [BIN, "run", "-s", "prod/STRIPE_API_KEY", "-r", "E2E Bidirectional Webhook", "--", "python3", helper_script, "STRIPE_API_KEY"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        wh_pend = wait_for_webhook(start_count=wh_before, timeout=15, event="access_request.pending", reason="E2E Bidirectional Webhook")
+        check(wh_pend["standard_webhook_valid"] is True, "Outbound pending webhook Standard Webhooks signature valid")
+        cb_req_id = wh_pend["payload"]["request_id"]
+        orig_wh_id = wh_pend["webhook_id"]
+
+        st_bad, _, _ = post_standard_webhook_callback({"request_id": cb_req_id, "action": "approve", "approver_user_id": "ext_alice"}, bad_sig=True)
+        check(st_bad == 401, f"Callback with invalid signature rejected (HTTP {st_bad})")
+
+        st_unauth, _, body_unauth = post_standard_webhook_callback({"request_id": cb_req_id, "action": "approve", "approver_user_id": "unknown_user"})
+        check(st_unauth == 403 and body_unauth.get("authorized") is False, f"Callback from unmapped user rejected with snake_case JSON (HTTP {st_unauth})")
+
+        fixed_cb_id = "cb_e2e_" + str(uuid.uuid4())
+        st_ok, _, body_ok = post_standard_webhook_callback(
+            {"request_id": cb_req_id, "action": "approve", "approver_user_id": "ext_alice", "grant_mode": "one_shot", "note": "Approved via E2E callback"},
+            msg_id=fixed_cb_id,
+        )
+        check(st_ok == 200 and body_ok.get("authorized") is True and body_ok.get("applied") is True, "Signed Standard Webhook callback approved request with snake_case JSON")
+
+        st_rep, _, _ = post_standard_webhook_callback(
+            {"request_id": cb_req_id, "action": "approve", "approver_user_id": "ext_alice", "grant_mode": "one_shot"},
+            msg_id=fixed_cb_id,
+        )
+        check(st_rep == 409, f"Replayed callback webhook-id rejected (HTTP {st_rep})")
+
+        cb_out, cb_err = cb_proc.communicate(timeout=15)
+        check(cb_proc.returncode == 0 and f"HASH_STRIPE_API_KEY={sha256_hex(SECRETS['STRIPE_API_KEY'])}" in cb_out, "CLI unblocked via SSE after bidirectional callback")
+        assert_no_secret_leak(cb_out + "\n" + cb_err)
+
+        wh_term = wait_for_webhook(start_count=wh_before, timeout=15, event="access_request.approved", request_id=cb_req_id)
+        check(wh_term["standard_webhook_valid"] is True and wh_term["payload"].get("original_webhook_id") == orig_wh_id, "Terminal access_request.approved webhook linked to original_webhook_id")
+    finally:
+        if cb_proc.poll() is None:
+            cb_proc.kill()
+
+    print("\n=== 13. Agent-Native Stdio MCP Server (goatwarden mcp) ===")
+    mcp_work = os.path.join(TMP_DIR, "mcp_work")
+    os.makedirs(mcp_work, exist_ok=True)
+    with open(os.path.join(mcp_work, ".env.mcp"), "w", encoding="utf-8") as mf:
+        mf.write("APP_TAG=e2e-mcp\nMCP_DEV_KEY=gw://dev/DEV_API_KEY\n")
+    mcp_script = os.path.join(mcp_work, "run_check.sh")
+    with open(mcp_script, "w", encoding="utf-8") as sf:
+        sf.write("#!/bin/sh\npython3 " + helper_script + " MCP_DEV_KEY\nprintf 'APP_TAG=%s\\n' \"$APP_TAG\"\n")
+    os.chmod(mcp_script, 0o755)
+
+    mcp_proc = subprocess.Popen(
+        [BIN, "mcp"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env, bufsize=1,
+    )
+    def mcp_rpc(req_obj):
+        mcp_proc.stdin.write(json.dumps(req_obj) + "\n")
+        mcp_proc.stdin.flush()
+        if "id" in req_obj:
+            return json.loads(mcp_proc.stdout.readline())
+        return None
+    try:
+        init_r = mcp_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}})
+        check(init_r["result"]["serverInfo"]["name"] == "goatwarden", "MCP initialize succeeded")
+        mcp_rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        ls_r = mcp_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "goatwarden_list_secrets", "arguments": {}}})
+        check(ls_r["result"]["structuredContent"]["count"] == 5, "MCP goatwarden_list_secrets returned 5 Infisical secrets")
+        assert_no_secret_leak(json.dumps(ls_r))
+
+        run_r = mcp_rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "goatwarden_run_command", "arguments": {
+            "env_files": [".env.mcp"],
+            "command": ["./run_check.sh"],
+            "working_dir": mcp_work,
+            "reason": "E2E MCP working_dir run",
+        }}})
+        run_sc = run_r["result"]["structuredContent"]
+        check(not run_r["result"].get("isError") and run_sc["exit_code"] == 0, f"MCP goatwarden_run_command with working_dir succeeded: {run_sc}")
+        check(f"HASH_MCP_DEV_KEY={sha256_hex(SECRETS['DEV_API_KEY'])}" in run_sc["stdout"] and "APP_TAG=e2e-mcp" in run_sc["stdout"], "MCP child resolved relative env_file & script and received real Infisical secret")
+        check("HAS_GW_TOKEN=False" in run_sc["stdout"], "MCP child did not inherit GOATWARDEN_TOKEN")
+        assert_no_secret_leak(json.dumps(run_r))
+
+        chk_r = mcp_rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "goatwarden_check_request", "arguments": {"request_id": run_sc["request_id"]}}})
+        check(chk_r["result"]["structuredContent"]["id"] == run_sc["request_id"], "MCP goatwarden_check_request returned request status")
+
+        deny_r = mcp_rpc({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "goatwarden_run_command", "arguments": {
+            "secrets": ["prod/STRIPE_API_KEY"],
+            "command": ["env"],
+        }}})
+        check(deny_r["result"].get("isError") is True and deny_r["result"]["structuredContent"]["error_code"] == "policy_denied", "MCP policy_denied returned structured actionable guidance")
+
+        leases_r = mcp_rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "goatwarden_list_leases", "arguments": {}}})
+        check(not leases_r["result"].get("isError") and "leases" in leases_r["result"]["structuredContent"], "MCP goatwarden_list_leases succeeded")
+    finally:
+        mcp_proc.stdin.close()
+        mcp_proc.wait(timeout=5)
+
+    print("\n=== 14. Tamper-Evident Audit SHA-256 Hash Chain (/v1/audit/verify) ===")
+    _, verify_resp = http_json("GET", "/v1/audit/verify", token=APPROVER_TOKEN, expected_status=200)
+    check(
+        verify_resp.get("valid") is True and verify_resp.get("total_events", 0) == verify_resp.get("checked_events", -1) and verify_resp.get("total_events", 0) >= 20,
+        f"/v1/audit/verify verified {verify_resp.get('checked_events')} chained events (head={verify_resp.get('head_hash', '')[:12]}...)",
+    )
+
+    print("\n=== 15. Zero Secrets at Rest in SQLite Files & Broker Logs ===")
     db_files = [os.path.join(DATA_DIR, fn) for fn in os.listdir(DATA_DIR) if fn.startswith("goatwarden.db")]
     check(len(db_files) >= 1, f"Found SQLite files on disk: {[os.path.basename(p) for p in db_files]}")
     for dbp in db_files:
@@ -351,13 +644,13 @@ def main():
     assert_no_secret_leak(logs_proc.stdout + "\n" + logs_proc.stderr)
     check(True, "Zero secret values in Broker container debug logs")
 
-    print("\n=== 11. Agent Revocation ===")
+    print("\n=== 16. Agent Revocation ===")
     res_rev = run_cli(["admin", "agents", "revoke", agent_id], {"GOATWARDEN_APPROVER_TOKEN": APPROVER_TOKEN})
     check(res_rev.returncode == 0, f"admin agents revoke exit=0 (stderr={res_rev.stderr.strip()})")
     res_after = run_cli(["list"], {"GOATWARDEN_TOKEN": agent_key})
     check(res_after.returncode != 0, f"Revoked agent immediately rejected on goatwarden list (exit={res_after.returncode})")
 
-    print("\nALL 11 REAL E2E SUITES PASSED!")
+    print("\nALL 16 REAL E2E SUITES PASSED!")
 
 
 if __name__ == "__main__":

@@ -50,6 +50,10 @@ def render_broker_yaml(workspace_id, client_id, client_secret):
   request_default_ttl: 5m
   request_max_ttl: 30m
   grant_ttl: 60s
+  lease_default_ttl: 10m
+  lease_max_ttl: 30m
+  lease_default_max_uses: 10
+  max_pending_per_agent: 5
 
 database:
   path: "/data/goatwarden.db"
@@ -96,6 +100,17 @@ policy:
       command_regex: "(^|[;&|\\\\s])(env|printenv|set|echo\\\\s+\\\\$)"
       effect: "deny"
 
+    - name: "auto-approve-dev-strict"
+      agent_tags:
+        - "dev-strict"
+      secret_refs:
+        - "dev/*"
+      modes:
+        - "cli"
+        - "api"
+      max_risk: "low"
+      effect: "auto_approve"
+
     - name: "auto-approve-dev"
       agent_tags:
         - "dev"
@@ -114,6 +129,7 @@ policy:
       modes:
         - "cli"
       command_regex: "^(python3|sh|./scripts/billing-)"
+      allow_lease: false
       effect: "require_approval"
 
     - name: "require-approval-prod"
@@ -123,17 +139,25 @@ policy:
         - "prod/*"
       modes:
         - "cli"
+      allow_lease: true
+      max_lease_ttl: 20m
       effect: "require_approval"
 
 notifiers:
   timeout: 5s
+  lease_presets: [10m, 20m]
   webhooks:
     - name: "e2e-webhook"
       url: "http://host.docker.internal:{WEBHOOK_PORT}/webhook"
       secret: "{WEBHOOK_SECRET}"
+      events: ["all"]
       headers:
         X-Source: "goatwarden-e2e-broker"
       timeout: 5s
+  webhook_callback:
+    secret: "{WEBHOOK_SECRET}"
+    allowed_users:
+      ext_alice: "alice"
 """
 
 

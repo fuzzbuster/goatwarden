@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -293,6 +294,19 @@ func runChildProcess(
 	stderr io.Writer,
 	secretValues []string,
 ) (exitCode int, durationMS int64, startErr error) {
+	return runChildProcessWithDir(ctx, "", commandArgv, childEnv, stdin, stdout, stderr, secretValues)
+}
+
+func runChildProcessWithDir(
+	ctx context.Context,
+	workingDir string,
+	commandArgv []string,
+	childEnv []string,
+	stdin io.Reader,
+	stdout io.Writer,
+	stderr io.Writer,
+	secretValues []string,
+) (exitCode int, durationMS int64, startErr error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	sigCh := make(chan os.Signal, 1)
@@ -306,9 +320,17 @@ func runChildProcess(
 		}
 	}()
 
+	execPath := commandArgv[0]
+	if workingDir != "" && !filepath.IsAbs(execPath) && strings.ContainsRune(execPath, os.PathSeparator) {
+		execPath = filepath.Join(workingDir, execPath)
+	}
+
 	out := scrub.NewWriter(stdout, secretValues)
 	errOut := scrub.NewWriter(stderr, secretValues)
-	child := exec.CommandContext(ctx, commandArgv[0], commandArgv[1:]...)
+	child := exec.CommandContext(ctx, execPath, commandArgv[1:]...)
+	if workingDir != "" {
+		child.Dir = workingDir
+	}
 	child.Env = childEnv
 	child.Stdin, child.Stdout, child.Stderr = stdin, out, errOut
 	child.Cancel = func() error {

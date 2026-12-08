@@ -180,6 +180,9 @@ func (s *Service) evaluateRequestLeasePolicy(ar *store.AccessRequest) (allowLeas
 
 func deriveDefaultLeaseCommandScope(mode string, command []string, action string) string {
 	if mode == string(store.AccessRequestModeCLI) && len(command) > 0 {
+		if risk.IsInterpreterExecutable(command[0]) {
+			return "exact:" + strings.Join(command, " ")
+		}
 		return "cmd:" + strings.TrimSpace(command[0])
 	}
 	if act := strings.TrimSpace(action); act != "" {

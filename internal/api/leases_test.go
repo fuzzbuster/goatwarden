@@ -326,3 +326,98 @@ policy:
 		t.Fatalf("expected 0 leases for agent-b, got %+v", listB.Leases)
 	}
 }
+
+func TestLeaseInterpreterDefaultExactScopeAndNoRiskEscalation(t *testing.T) {
+	const leasePolicy = `
+policy:
+  rules:
+    - name: "prod-approval"
+      secret_refs: ["prod/*"]
+      allow_lease: true
+      effect: "require_approval"
+`
+	h, _ := newLeaseHarness(t, leasePolicy)
+	_, agentKey := h.createAgent("interp-agent", "ops")
+
+	// 1. Low-risk interpreter script command gets default exact: scope (not broad cmd:python3).
+	resp, body := h.doJSON(http.MethodPost, "/v1/requests", agentKey, map[string]any{
+		"secret_refs": []string{"prod/DB_PASS"},
+		"mode":        "cli",
+		"command":     []string{"python3", "scripts/sync.py"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create python3 script req: %d %s", resp.StatusCode, string(body))
+	}
+	var req1 broker.AccessRequestView
+	_ = json.Unmarshal(body, &req1)
+
+	resp, body = h.doJSON(http.MethodPost, "/v1/approvals/"+req1.ID+"/approve", testApproverToken, map[string]any{
+		"grant_mode": "lease",
+		"lease_ttl":  "10m",
+		"max_uses":   5,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve lease: %d %s", resp.StatusCode, string(body))
+	}
+	var approved1 broker.AccessRequestView
+	_ = json.Unmarshal(body, &approved1)
+	if approved1.Grant == nil || approved1.Grant.ScopeCommandPattern == nil || *approved1.Grant.ScopeCommandPattern != "exact:python3 scripts/sync.py" {
+		t.Fatalf("expected exact:python3 scripts/sync.py default scope for interpreter, got %+v", approved1.Grant)
+	}
+
+	// Same exact script reuses the lease.
+	resp, body = h.doJSON(http.MethodPost, "/v1/requests", agentKey, map[string]any{
+		"secret_refs": []string{"prod/DB_PASS"},
+		"mode":        "cli",
+		"command":     []string{"python3", "scripts/sync.py"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create repeat req: %d %s", resp.StatusCode, string(body))
+	}
+	var reqRepeat broker.AccessRequestView
+	_ = json.Unmarshal(body, &reqRepeat)
+	if reqRepeat.Status != "approved" || reqRepeat.ApproverID == nil || *reqRepeat.ApproverID != "lease:"+approved1.Grant.ID {
+		t.Fatalf("expected exact repeat to reuse lease, got %+v", reqRepeat)
+	}
+
+	// Different python3 script must NOT reuse the exact: lease.
+	resp, body = h.doJSON(http.MethodPost, "/v1/requests", agentKey, map[string]any{
+		"secret_refs": []string{"prod/DB_PASS"},
+		"mode":        "cli",
+		"command":     []string{"python3", "scripts/other.py"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create other script req: %d %s", resp.StatusCode, string(body))
+	}
+	var reqOther broker.AccessRequestView
+	_ = json.Unmarshal(body, &reqOther)
+	if reqOther.Status != "pending" {
+		t.Fatalf("expected different python3 script to stay pending, got %+v", reqOther)
+	}
+
+	// 2. Even if an Approver explicitly sets broad cmd:python3 on a low-risk request,
+	//    a medium-risk inline python3 -c request must NOT escalate risk by reusing that lease.
+	resp, body = h.doJSON(http.MethodPost, "/v1/approvals/"+reqOther.ID+"/approve", testApproverToken, map[string]any{
+		"grant_mode":            "lease",
+		"lease_ttl":             "10m",
+		"max_uses":              5,
+		"scope_command_pattern": "cmd:python3",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("approve broad cmd:python3 lease: %d %s", resp.StatusCode, string(body))
+	}
+
+	resp, body = h.doJSON(http.MethodPost, "/v1/requests", agentKey, map[string]any{
+		"secret_refs": []string{"prod/DB_PASS"},
+		"mode":        "cli",
+		"command":     []string{"python3", "-c", "print('inline')"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create medium-risk inline req: %d %s", resp.StatusCode, string(body))
+	}
+	var reqMed broker.AccessRequestView
+	_ = json.Unmarshal(body, &reqMed)
+	if reqMed.Status != "pending" || reqMed.RiskLevel != "medium" {
+		t.Fatalf("expected medium-risk inline command not to reuse low-risk lease (must stay pending), got status=%q risk=%q", reqMed.Status, reqMed.RiskLevel)
+	}
+}

@@ -168,10 +168,27 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 				return fmt.Errorf("list active leases: %w", err)
 			}
 			for _, candidate := range activeLeases {
-				if leaseCoversRequest(candidate, input.SecretRefs, input.Mode, input.Command, input.Action) {
-					matchedLease = candidate
-					break
+				if !leaseCoversRequest(candidate, input.SecretRefs, input.Mode, input.Command, input.Action) {
+					continue
 				}
+				// Prevent silent risk escalation on Lease reuse: a request with
+				// risk higher than the originating request that was approved for
+				// this Lease must go through fresh human approval.
+				if assessment.Level.Exceeds(risk.LevelLow) {
+					originAR, originErr := tx.GetAccessRequest(ctx, candidate.RequestID)
+					if originErr != nil {
+						continue
+					}
+					originRisk, parseErr := risk.ParseLevel(originAR.RiskLevel)
+					if parseErr != nil {
+						originRisk = risk.LevelLow
+					}
+					if assessment.Level.Exceeds(originRisk) {
+						continue
+					}
+				}
+				matchedLease = candidate
+				break
 			}
 		}
 
