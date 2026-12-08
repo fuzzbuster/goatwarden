@@ -115,7 +115,7 @@ func executeRun(cmd *cobra.Command, args []string, opts *runOptions) error {
 	} else if ar.Status == "approved" && ar.Grant != nil && ar.Grant.Mode == "lease" && ar.ApproverID != nil && strings.HasPrefix(*ar.ApproverID, "lease:") {
 		_, _ = fmt.Fprintf(
 			stderr,
-			"goatwarden: access request %s approved via active lease %s (uses %d/%d, expires %s)\n",
+			"goatwarden: access request %s approved via active lease %s (remaining before redeem: %d/%d, expires %s)\n",
 			ar.ID,
 			ar.Grant.ID,
 			ar.Grant.RemainingUses,
@@ -230,7 +230,7 @@ func waitForApproval(
 		if current.Grant != nil && current.Grant.Mode == "lease" {
 			_, _ = fmt.Fprintf(
 				stderr,
-				"goatwarden: access request %s approved with lease %s (uses %d/%d, expires %s)\n",
+				"goatwarden: access request %s approved with lease %s (remaining before redeem: %d/%d, expires %s)\n",
 				current.ID,
 				current.Grant.ID,
 				current.Grant.RemainingUses,

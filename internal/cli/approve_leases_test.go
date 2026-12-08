@@ -90,7 +90,7 @@ func TestCLIApproveAndAdminLeasesLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approve allow --lease failed: %v (stderr=%q)", err, allowErrOut)
 	}
-	if !strings.Contains(allowOut, "Lease Grant") || !strings.Contains(allowOut, "uses 3/3") {
+	if !strings.Contains(allowOut, "Lease Grant") || !strings.Contains(allowOut, "remaining 3/3") {
 		t.Fatalf("unexpected approve allow output:\n%s", allowOut)
 	}
 
@@ -102,7 +102,7 @@ func TestCLIApproveAndAdminLeasesLifecycle(t *testing.T) {
 	if !strings.Contains(firstRun.stdout, sha256Hex("sk_live_super_secret_stripe_key")) {
 		t.Fatalf("first run missing injected secret hash: %q", firstRun.stdout)
 	}
-	if !strings.Contains(firstRun.stderr, "approved with lease") {
+	if !strings.Contains(firstRun.stderr, "approved with lease") || !strings.Contains(firstRun.stderr, "remaining before redeem: 3/3") {
 		t.Fatalf("first run stderr missing lease approval summary: %q", firstRun.stderr)
 	}
 
@@ -114,7 +114,7 @@ func TestCLIApproveAndAdminLeasesLifecycle(t *testing.T) {
 	if !strings.Contains(secondOut, sha256Hex("sk_live_super_secret_stripe_key")) {
 		t.Fatalf("second run missing injected secret hash: %q", secondOut)
 	}
-	if !strings.Contains(secondErrOut, "approved via active lease") {
+	if !strings.Contains(secondErrOut, "approved via active lease") || !strings.Contains(secondErrOut, "remaining before redeem: 2/3") {
 		t.Fatalf("second run stderr missing active lease summary: %q", secondErrOut)
 	}
 
@@ -123,7 +123,7 @@ func TestCLIApproveAndAdminLeasesLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("admin leases list failed: %v", err)
 	}
-	if !strings.Contains(leasesOut, "cli-agent") || !strings.Contains(leasesOut, "active") || !strings.Contains(leasesOut, "1/3") {
+	if !strings.Contains(leasesOut, "REMAINING") || !strings.Contains(leasesOut, "cli-agent") || !strings.Contains(leasesOut, "active") || !strings.Contains(leasesOut, "1/3") {
 		t.Fatalf("admin leases list missing expected row:\n%s", leasesOut)
 	}
 

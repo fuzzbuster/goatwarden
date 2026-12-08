@@ -98,7 +98,7 @@ func newAdminLeasesListCmd(conn *adminConnFlags) *cobra.Command {
 			}
 
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			if _, err := fmt.Fprintln(tw, "ID\tAGENT\tSTATUS\tUSES\tSECRETS\tSCOPE\tEXPIRES AT"); err != nil {
+			if _, err := fmt.Fprintln(tw, "ID\tAGENT\tSTATUS\tREMAINING\tSECRETS\tSCOPE\tEXPIRES AT"); err != nil {
 				return err
 			}
 			for _, l := range leases {

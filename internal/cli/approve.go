@@ -268,7 +268,7 @@ func newApproveAllowCmd(conn *adminConnFlags) *cobra.Command {
 				}
 				_, err = fmt.Fprintf(
 					out,
-					"Approved Access Request %s with Lease Grant %s (uses %d/%d, scope %s, expires %s).\n",
+					"Approved Access Request %s with Lease Grant %s (remaining %d/%d, scope %s, expires %s).\n",
 					approved.ID,
 					approved.Grant.ID,
 					approved.Grant.RemainingUses,
