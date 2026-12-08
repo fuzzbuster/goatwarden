@@ -13,8 +13,13 @@ COPY internal ./internal
 
 ARG TARGETOS=linux
 ARG TARGETARCH
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILD_DATE=unknown
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/goatwarden ./cmd/goatwarden
+    go build -trimpath \
+    -ldflags="-s -w -X github.com/goatwarden/goatwarden/internal/version.Version=${VERSION} -X github.com/goatwarden/goatwarden/internal/version.Commit=${COMMIT} -X github.com/goatwarden/goatwarden/internal/version.Date=${BUILD_DATE}" \
+    -o /out/goatwarden ./cmd/goatwarden
 
 # Stage 2: Minimal non-root runtime image with persisted SQLite storage volume.
 FROM alpine:3.21
