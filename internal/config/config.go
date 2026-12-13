@@ -757,7 +757,7 @@ func validateBitwardenItemField(raw string) error {
 	}
 	lower := strings.ToLower(trimmed)
 	switch lower {
-	case "auto", "password", "username", "notes", "uri":
+	case "auto", "password", "username", "notes", "uri", "totp":
 		return nil
 	}
 	if strings.HasPrefix(lower, "field:") {
@@ -766,5 +766,5 @@ func validateBitwardenItemField(raw string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("unsupported value %q (expected auto, password, username, notes, uri, or field:<name>)", raw)
+	return fmt.Errorf("unsupported value %q (expected auto, password, username, notes, uri, totp, or field:<name>)", raw)
 }

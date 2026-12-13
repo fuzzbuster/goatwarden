@@ -47,3 +47,7 @@ _Avoid_: ACL, whitelist, permission config
 **Audit Event**:
 An immutable record capturing every lifecycle action around secret access (request creation, approval decision, secret redemption, command exit metadata).
 _Avoid_: Log entry, access history
+
+**TOTP**:
+A time-based one-time password (RFC 6238) computed from a shared authenticator key held on a Bitwarden Login cipher. When a namespace maps `field: "totp"`, the Broker generates the current code just-in-time at Grant redemption inside the E2EE provider and returns only that code. The authenticator key is never stored, logged, audited, or returned, and the code is intended for immediate use.
+_Avoid_: OTP seed, 2FA code, authenticator secret

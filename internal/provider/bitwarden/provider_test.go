@@ -2,12 +2,19 @@ package bitwarden_test
 
 import (
 	"context"
+	"crypto"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/x509"
+	"encoding/base32"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -736,5 +743,132 @@ func TestBitwardenProviderSingleFlightSyncAndDuplicateKeyFailClosed(t *testing.T
 	}
 	if _, err := p.FetchSecrets(context.Background(), "dup", []string{"SAME_KEY"}); err == nil || !strings.Contains(err.Error(), "duplicate secret key") {
 		t.Fatalf("expected duplicate secret key error in FetchSecrets, got %v", err)
+	}
+}
+
+// independentRFC6238 recomputes a TOTP code entirely within the test (separate
+// implementation from the production generator) so the integration assertion is
+// not circular.
+func independentRFC6238(t *testing.T, seedB32 string, now time.Time, period int64, digits int, algo crypto.Hash) string {
+	t.Helper()
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(seedB32)
+	if err != nil {
+		t.Fatalf("decode base32 seed: %v", err)
+	}
+	var newHash func() hash.Hash
+	switch algo {
+	case crypto.SHA1:
+		newHash = sha1.New
+	default:
+		t.Fatalf("test helper only covers SHA1 in this case")
+	}
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(now.Unix())/uint64(period))
+	mac := hmac.New(newHash, key)
+	mac.Write(buf[:])
+	sum := mac.Sum(nil)
+	off := int(sum[len(sum)-1] & 0x0f)
+	value := (int(sum[off]&0x7f) << 24) | (int(sum[off+1]&0xff) << 16) |
+		(int(sum[off+2]&0xff) << 8) | (int(sum[off+3]) & 0xff)
+	mod := 1
+	for i := 0; i < digits; i++ {
+		mod *= 10
+	}
+	return fmt.Sprintf("%0*d", digits, value%mod)
+}
+
+func TestFetchSecretsTOTPField(t *testing.T) {
+	fx := newFakeVaultFixture(t, bitwarden.KDFConfig{Type: bitwarden.KDFPBKDF2SHA256, Iterations: 100000})
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	const seed = "JBSWY3DPEHPK3PXP"
+	totpURI := "otpauth://totp/Acme:login?secret=" + seed + "&issuer=Acme&algorithm=SHA1&digits=6&period=30"
+
+	syncPayload := bitwarden.SyncResponse{
+		Profile: bitwarden.SyncProfile{
+			ID:    "user-001",
+			Email: fx.email,
+			Key:   fx.protectedKey,
+		},
+		Folders: []bitwarden.SyncFolder{
+			{ID: "folder-dev", Name: mustEnc(t, "dev", fx.userSymKey)},
+		},
+		Ciphers: []bitwarden.SyncCipher{
+			{
+				ID:       "cipher-otp",
+				Type:     bitwarden.CipherTypeLogin,
+				FolderID: strPtr("folder-dev"),
+				Name:     mustEnc(t, "OTP_LOGIN", fx.userSymKey),
+				Login: &bitwarden.SyncCipherLogin{
+					Password: strPtr(mustEnc(t, "pw", fx.userSymKey)),
+					TOTP:     strPtr(mustEnc(t, totpURI, fx.userSymKey)),
+				},
+			},
+			{
+				ID:       "cipher-plain",
+				Type:     bitwarden.CipherTypeLogin,
+				FolderID: strPtr("folder-dev"),
+				Name:     mustEnc(t, "PLAIN_LOGIN", fx.userSymKey),
+				Login: &bitwarden.SyncCipherLogin{
+					Password: strPtr(mustEnc(t, "pw2", fx.userSymKey)),
+				},
+			},
+		},
+	}
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/identity/connect/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"tok-1","expires_in":3600,"token_type":"Bearer"}`))
+		case "/identity/accounts/prelogin":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"kdf": fx.kdf.Type, "kdfIterations": fx.kdf.Iterations})
+		case "/api/sync":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(syncPayload)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	p, err := bitwarden.New(bitwarden.Options{
+		BaseURL:        "https://vaultwarden.internal",
+		AuthMode:       bitwarden.AuthModeAPIKey,
+		ClientID:       fx.clientID,
+		ClientSecret:   fx.clientSecret,
+		MasterPassword: fx.masterPassword,
+		Namespaces: map[string]bitwarden.NamespaceConfig{
+			"otp": {FolderID: "folder-dev", Mode: bitwarden.ModeItem, Field: "totp"},
+		},
+		HTTPClient: &http.Client{Transport: handlerRoundTripper{handler: handler}},
+		Clock:      clock.NewFake(now),
+	})
+	if err != nil {
+		t.Fatalf("bitwarden.New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	ctx := context.Background()
+
+	keys, err := p.ListSecrets(ctx, "otp")
+	if err != nil {
+		t.Fatalf("ListSecrets: %v", err)
+	}
+	if !slices.Equal(keys, []string{"OTP_LOGIN", "PLAIN_LOGIN"}) {
+		t.Fatalf("listed keys = %v", keys)
+	}
+
+	want := independentRFC6238(t, seed, now, 30, 6, crypto.SHA1)
+	vals, err := p.FetchSecrets(ctx, "otp", []string{"OTP_LOGIN"})
+	if err != nil {
+		t.Fatalf("FetchSecrets totp: %v", err)
+	}
+	if got := vals["OTP_LOGIN"]; got != want {
+		t.Fatalf("totp code = %q, want independently computed %q", got, want)
+	}
+
+	// A login cipher without an authenticator key must fail loudly, not return empty.
+	if _, err := p.FetchSecrets(ctx, "otp", []string{"PLAIN_LOGIN"}); err == nil || !strings.Contains(err.Error(), "totp") {
+		t.Fatalf("expected no-totp error, got %v", err)
 	}
 }

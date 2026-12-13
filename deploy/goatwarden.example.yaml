@@ -104,7 +104,7 @@ provider:
   #     organization_id: "11111111-2222-3333-4444-555555555555"
   #     collection: "prod-billing"                 # Organization Collection name (or collection_id)
   #     mode: "item"
-  #     # field: "auto"                            # Optional: auto | password | username | notes | uri | field:<name>
+  #     # field: "auto"                            # Optional: auto | password | username | notes | uri | totp | field:<name>
   #   prod/app:
   #     folder: "prod"
   #     item: "app-env"                            # Single item whose custom fields become <namespace>/<FIELD_NAME>

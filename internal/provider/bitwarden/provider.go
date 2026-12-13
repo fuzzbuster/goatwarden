@@ -63,10 +63,11 @@ type Provider struct {
 	email          string
 	masterPassword string
 	timeout        time.Duration
+	clock          clock.Clock
 	namespaces     map[string]NamespaceConfig
 
-	syncMu     sync.Mutex
-	inFlight   *syncCall
+	syncMu   sync.Mutex
+	inFlight *syncCall
 
 	keyMu          sync.Mutex
 	derivedEmail   string
@@ -126,11 +127,17 @@ func New(opts Options) (*Provider, error) {
 		timeout = defaultTimeout
 	}
 
+	clk := opts.Clock
+	if clk == nil {
+		clk = clock.RealClock{}
+	}
+
 	return &Provider{
 		client:         client,
 		email:          NormalizeEmail(opts.Email),
 		masterPassword: opts.MasterPassword,
 		timeout:        timeout,
+		clock:          clk,
 		namespaces:     namespaces,
 		orgKeys:        make(map[string]*SymmetricKey),
 		orgCiphertexts: make(map[string]string),
@@ -193,7 +200,7 @@ func validateItemField(raw string) error {
 	}
 	lower := strings.ToLower(raw)
 	switch lower {
-	case "auto", "password", "username", "notes", "uri":
+	case "auto", "password", "username", "notes", "uri", "totp":
 		return nil
 	}
 	if strings.HasPrefix(lower, "field:") {
@@ -388,7 +395,7 @@ func (p *Provider) fetchItemMode(
 			clear(out)
 			return nil, fmt.Errorf("%w: %s/%s", provider.ErrSecretNotFound, namespace, k)
 		}
-		val, err := extractCipherValue(c, kr, nsCfg.Field)
+		val, err := extractCipherValue(c, kr, nsCfg.Field, p.clock)
 		if err != nil {
 			clear(out)
 			return nil, fmt.Errorf("bitwarden namespace %q key %q: %w", namespace, k, err)
@@ -454,7 +461,7 @@ func (p *Provider) fetchFieldsMode(
 	return out, nil
 }
 
-func extractCipherValue(c SyncCipher, kr *keyRing, fieldSpec string) (string, error) {
+func extractCipherValue(c SyncCipher, kr *keyRing, fieldSpec string, clk clock.Clock) (string, error) {
 	cKey, cleanup, err := kr.keyForCipher(c)
 	if err != nil {
 		return "", err
@@ -501,6 +508,24 @@ func extractCipherValue(c SyncCipher, kr *keyRing, fieldSpec string) (string, er
 			return "", fmt.Errorf("cipher has no login uri")
 		}
 		return DecryptString(*c.Login.URIs[0].URI, cKey)
+	case "totp":
+		if c.Login == nil || c.Login.TOTP == nil || strings.TrimSpace(*c.Login.TOTP) == "" {
+			return "", fmt.Errorf("cipher has no login totp")
+		}
+		encTOTP, err := DecryptString(*c.Login.TOTP, cKey)
+		if err != nil {
+			return "", fmt.Errorf("decrypt login totp: %w", err)
+		}
+		params, err := parseTOTPSecret(encTOTP)
+		if err != nil {
+			return "", fmt.Errorf("parse login totp: %w", err)
+		}
+		defer clear(params.secret)
+		code, err := generateTOTP(params, clk.Now())
+		if err != nil {
+			return "", fmt.Errorf("generate login totp: %w", err)
+		}
+		return code, nil
 	}
 
 	if strings.HasPrefix(lower, "field:") {

@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base32"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -46,6 +50,7 @@ const (
 	secretSentryDSN   = "https://pub@sentry.e2e.internal/42"
 	secretStripeKey   = "sk_live_vw_org_cipherkey_xyz987"
 	secretArgonVal    = "argon2id_live_vaultwarden_val_42"
+	secretTOTPSeed    = "JBSWY3DPEHPK3PXP"
 )
 
 func main() {
@@ -170,9 +175,9 @@ func registerAccount(baseURL string, acc *vwAccount) error {
 	// 1. POST /identity/accounts/register/send-verification-email -> returns token string when SIGNUPS_VERIFY=false
 	// 2. POST /identity/accounts/register/finish
 	sendBody := map[string]any{
-		"email":                    acc.email,
-		"name":                     "Goatwarden E2E",
-		"receiveMarketingEmails":   false,
+		"email":                  acc.email,
+		"name":                   "Goatwarden E2E",
+		"receiveMarketingEmails": false,
 	}
 	status, raw, err := httpJSON(http.MethodPost, baseURL+"/identity/accounts/register/send-verification-email", "", sendBody)
 	if err != nil {
@@ -184,18 +189,18 @@ func registerAccount(baseURL string, acc *vwAccount) error {
 			return fmt.Errorf("unexpected verification token response (status %d): %s", status, string(raw))
 		}
 		finishBody := map[string]any{
-			"email":                   acc.email,
-			"name":                    "Goatwarden E2E",
-			"masterPasswordHash":      acc.passwordHash,
-			"masterPasswordHint":      "",
-			"emailVerificationToken":  verifyToken,
-			"userSymmetricKey":        acc.protectedKey,
+			"email":                  acc.email,
+			"name":                   "Goatwarden E2E",
+			"masterPasswordHash":     acc.passwordHash,
+			"masterPasswordHint":     "",
+			"emailVerificationToken": verifyToken,
+			"userSymmetricKey":       acc.protectedKey,
 			"userAsymmetricKeys": map[string]string{
 				"publicKey":           acc.pubKeyB64,
 				"encryptedPrivateKey": acc.protectedPriv,
 			},
-			"kdf":            acc.kdf.Type,
-			"kdfIterations":  acc.kdf.Iterations,
+			"kdf":           acc.kdf.Type,
+			"kdfIterations": acc.kdf.Iterations,
 		}
 		if acc.kdf.Type == bitwarden.KDFArgon2id {
 			finishBody["kdfMemory"] = acc.kdf.Memory
@@ -406,6 +411,8 @@ func runBootstrap() error {
 		"login": map[string]any{
 			"username": enc(secretDBUser, acc.userSymKey),
 			"password": enc(secretDBPassword, acc.userSymKey),
+			"totp": enc("otpauth://totp/Goatwarden:DB?secret="+secretTOTPSeed+
+				"&issuer=Goatwarden&algorithm=SHA1&digits=6&period=60", acc.userSymKey),
 			"uris": []map[string]any{
 				{"uri": enc("postgres://db.internal:5432", acc.userSymKey)},
 			},
@@ -443,6 +450,16 @@ func runBootstrap() error {
 	}
 	if st, b, err := httpJSON(http.MethodPut, vwURL+"/api/ciphers/"+deletedID+"/delete", acc.accessToken, nil); err != nil || st < 200 || st >= 300 {
 		return fmt.Errorf("soft-delete cipher (%d, err=%v): %s", st, err, string(b))
+	}
+
+	if _, err := createPersonalCipher(map[string]any{
+		"type": bitwarden.CipherTypeLogin,
+		"name": enc("BAD_OTP", acc.userSymKey),
+		"login": map[string]any{
+			"totp": enc("otpauth://totp/%zz?secret="+secretTOTPSeed, acc.userSymKey),
+		},
+	}); err != nil {
+		return err
 	}
 
 	// Single item for mode: "fields"
@@ -619,6 +636,15 @@ provider:
       folder: "dev"
       mode: "item"
       field: "field:API_TOKEN"
+    dev/otp:
+      folder: "dev"
+      item: "DB_PASSWORD"
+      mode: "item"
+      field: "totp"
+    dev/bad-otp:
+      item: "BAD_OTP"
+      mode: "item"
+      field: "totp"
     app/env:
       folder: "app-config"
       item: "backend-env"
@@ -680,6 +706,28 @@ policy:
 func sha256Hex(s string) string {
 	h := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(h[:])
+}
+
+// liveRFC6238 is an independent TOTP implementation for the E2E assertion so
+// the expected code is not produced by the production generator under test.
+func liveRFC6238(seedB32 string, t time.Time, period int64, digits int) string {
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(seedB32)
+	if err != nil {
+		panic(fmt.Sprintf("decode totp seed: %v", err))
+	}
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(t.Unix())/uint64(period))
+	mac := hmac.New(sha1.New, key)
+	mac.Write(buf[:])
+	sum := mac.Sum(nil)
+	off := int(sum[len(sum)-1] & 0x0f)
+	value := (int(sum[off]&0x7f) << 24) | (int(sum[off+1]&0xff) << 16) |
+		(int(sum[off+2]&0xff) << 8) | (int(sum[off+3]) & 0xff)
+	mod := 1
+	for i := 0; i < digits; i++ {
+		mod *= 10
+	}
+	return fmt.Sprintf("%0*d", digits, value%mod)
 }
 
 func runVerify() error {
@@ -749,8 +797,10 @@ func runVerify() error {
 		"app/env/SENTRY_DSN",
 		"dev/DB_PASSWORD",
 		"dev/REDIS_URL",
+		"dev/bad-otp/BAD_OTP",
 		"dev/custom/DB_PASSWORD",
 		"dev/custom/REDIS_URL",
+		"dev/otp/DB_PASSWORD",
 		"dev/user/DB_PASSWORD",
 		"dev/user/REDIS_URL",
 		"prod/billing/STRIPE_API_KEY",
@@ -758,12 +808,12 @@ func runVerify() error {
 	if !slices.Equal(refs, wantRefs) {
 		return fmt.Errorf("listed refs = %v, want %v", refs, wantRefs)
 	}
-	for _, forbidden := range []string{secretDBPassword, secretRedisURL, secretJWTSecret, secretStripeKey, secretDeleted, "DELETED_SECRET"} {
+	for _, forbidden := range []string{secretDBPassword, secretRedisURL, secretJWTSecret, secretStripeKey, secretDeleted, secretTOTPSeed, "DELETED_SECRET"} {
 		if strings.Contains(string(listOut), forbidden) {
 			return fmt.Errorf("list output leaked forbidden token %q", forbidden)
 		}
 	}
-	fmt.Printf("   -> Discovered all %d Secret References across 5 Namespaces (zero values, deleted item skipped).\n", len(refs))
+	fmt.Printf("   -> Discovered all %d Secret References (zero values, deleted item skipped).\n", len(refs))
 
 	// 3. Auto-approved goatwarden run across folder items, explicit fields, and mode: "fields"!
 	fmt.Println("[e2e-vw] 3. Verifying auto-approved JIT fetch & scrubbing (Folder items + Fields mode)...")
@@ -912,8 +962,51 @@ print("ORG_LEAK=" + v)
 	}
 	fmt.Println("   -> Argon2id KDF + password auth succeeded against live Vaultwarden.")
 
-	// 7. Verify zero secrets at rest in Broker SQLite files.
-	fmt.Println("[e2e-vw] 7. Verifying zero plaintext secrets at rest in SQLite files...")
+	// 7. Redeem both a valid TOTP and a malformed encrypted authenticator URI.
+	fmt.Println("[e2e-vw] 7. Verifying TOTP redemption and safe errors...")
+	redeem := func(ref string) (int, []byte, error) {
+		status, body, err := httpJSON(http.MethodPost, brokerURL+"/v1/requests", createdAgent.APIKey, map[string]any{
+			"secret_refs": []string{ref}, "mode": "api", "action": "verify TOTP",
+		})
+		if err != nil || status != http.StatusCreated {
+			return 0, nil, fmt.Errorf("create TOTP request (status %d, err %v)", status, err)
+		}
+		var req struct{ ID, Status string }
+		if err := json.Unmarshal(body, &req); err != nil || req.ID == "" || req.Status != "approved" {
+			return 0, nil, fmt.Errorf("expected approved TOTP request (status %q, err %v)", req.Status, err)
+		}
+		return httpJSON(http.MethodPost, brokerURL+"/v1/requests/"+req.ID+"/redeem", createdAgent.APIKey, nil)
+	}
+	const otpRef = "dev/otp/DB_PASSWORD"
+	before := time.Now()
+	status, body, err := redeem(otpRef)
+	after := time.Now()
+	if err != nil || status != http.StatusOK {
+		return fmt.Errorf("redeem TOTP (status %d, err %v)", status, err)
+	}
+	var redeemed struct{ Secrets map[string]string }
+	if err := json.Unmarshal(body, &redeemed); err != nil || len(redeemed.Secrets) != 1 {
+		return fmt.Errorf("invalid TOTP redemption response")
+	}
+	code := redeemed.Secrets[otpRef]
+	if code != liveRFC6238(secretTOTPSeed, before, 60, 6) && code != liveRFC6238(secretTOTPSeed, after, 60, 6) {
+		return fmt.Errorf("redeemed TOTP did not match an independent RFC6238 code")
+	}
+	status, body, err = redeem("dev/bad-otp/BAD_OTP")
+	if err != nil || status != http.StatusBadGateway || bytes.Contains(body, []byte(secretTOTPSeed)) {
+		return fmt.Errorf("expected a safe provider failure for malformed TOTP (status %d, err %v)", status, err)
+	}
+	logs, err := exec.Command("docker", "compose", "-f", "e2e/docker-compose.vaultwarden.yml", "logs", "goatwarden").Output()
+	if err != nil {
+		return fmt.Errorf("read broker logs: %w", err)
+	}
+	if !bytes.Contains(logs, []byte("invalid otpauth uri")) || bytes.Contains(logs, []byte(secretTOTPSeed)) {
+		return fmt.Errorf("expected a redacted TOTP diagnostic in broker logs")
+	}
+	fmt.Println("   -> Approved TOTP matched RFC6238; malformed TOTP returned 502 with a redacted Broker log.")
+
+	// 8. Verify zero secrets at rest in Broker SQLite files.
+	fmt.Println("[e2e-vw] 8. Verifying zero plaintext secrets at rest in SQLite files...")
 	allSecrets := []string{
 		secretDBPassword,
 		secretRedisURL,
@@ -923,11 +1016,15 @@ print("ORG_LEAK=" + v)
 		secretStripeKey,
 		meta.MasterPassword,
 		meta.ClientSecret,
+		secretTOTPSeed,
 	}
 	for _, fname := range []string{"goatwarden.db", "goatwarden.db-wal", "goatwarden.db-shm"} {
 		data, err := os.ReadFile(filepath.Join(tmpDir, "data", fname))
-		if err != nil {
+		if os.IsNotExist(err) && fname != "goatwarden.db" {
 			continue
+		}
+		if err != nil {
+			return err
 		}
 		for _, sec := range allSecrets {
 			if bytes.Contains(data, []byte(sec)) {
