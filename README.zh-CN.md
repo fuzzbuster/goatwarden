@@ -34,6 +34,7 @@ flowchart LR
 - Broker 审核的是 Agent **声明的**命令或操作。`command_regex` 匹配的是以空格拼接的参数列表，并不验证实际运行的可执行文件、脚本内容或环境。只为可信的 Agent 和命令授权。
 - 输出脱敏只用于减少托管 `stdout`、`stderr` 上的意外披露，**不是沙箱**。目标进程及其后代能够读取注入的密钥；CLI 不限制文件和网络写入、同一操作系统账号下其他进程的访问，也无法覆盖任意输出变换。目标进程不继承 `GOATWARDEN_TOKEN` 和 `GOATWARDEN_APPROVER_TOKEN`；审批凭据也不应放在 Agent 自身的环境里。
 - Broker 不持久化从 Secret Provider 拉取的值；命令、申请理由、审批备注等提交的元数据可能写入 SQLite 或发往 Notifier，不要把密钥写进这些字段。吊销可阻止后续兑换，无法收回已交付的值。
+- 当前 Infisical 适配器在发现时会将目录原始值读入 Broker 内存，再只返回名称；兑换也读取目录，再只返回获批的键。上游读取范围见 [ADR-0004](docs/adr/0004-jit-secret-fetch-on-redeem.md)。
 
 ## 快速开始
 

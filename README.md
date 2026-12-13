@@ -34,6 +34,7 @@ flowchart LR
 - The Broker checks the **declared** command or action. `command_regex` matches a space-joined CLI argument list; it does not attest to which executable, script contents, or environment will be used. Only approve commands and Agents you trust.
 - Output scrubbing reduces accidental disclosure on the managed `stdout` and `stderr` streams; it is **not a sandbox**. The child and its descendants can read injected secrets. The CLI does not control file/network writes, other processes with access to the same OS account, or arbitrary output transformations. Child commands do not inherit `GOATWARDEN_TOKEN` or `GOATWARDEN_APPROVER_TOKEN`; keep Approver credentials outside the Agent's own environment as well.
 - Provider values are not persisted by the Broker. Commands, reasons, decision notes, and other supplied metadata can appear in SQLite or Notifiers: never put secret values there. Revocation prevents subsequent redemption; it cannot recall values already delivered.
+- The current Infisical adapter reads raw directory values into Broker memory during discovery, then returns only names. Redemption also reads the directory and returns only approved keys. This upstream read scope is described in [ADR-0004](docs/adr/0004-jit-secret-fetch-on-redeem.md).
 
 ## Quick Start
 
