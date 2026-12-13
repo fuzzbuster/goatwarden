@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -343,5 +344,33 @@ func TestCLIMCPServerStdioProtocolToolsScrubbingAndStructuredErrors(t *testing.T
 	noSecMsg, _ := noSecRes.StructuredContent["message"].(string)
 	if !noSecRes.IsError || strings.Contains(noSecMsg, "-s") || strings.Contains(noSecMsg, "--env-file") {
 		t.Fatalf("expected MCP-native missing secrets message, got: %s", rawNoSec)
+	}
+
+	for i, code := range []int{0, 42} {
+		result, raw := callTool(17+i, "goatwarden_run_command", map[string]any{
+			"secrets": []string{"dev/REDIS_URL"},
+			"command": helperCommand("exit", strconv.Itoa(code), "complete stdout", "complete stderr"),
+		})
+		if result.IsError != (code != 0) || result.StructuredContent["exit_code"] != float64(code) ||
+			result.StructuredContent["stdout"] != "complete stdout\n" || result.StructuredContent["stderr"] != "complete stderr\n" {
+			t.Fatalf("unexpected execution result for exit %d: %s", code, raw)
+		}
+		if code != 0 && (result.StructuredContent["error_code"] != "command_failed" || result.StructuredContent["message"] != "command exited with status 42") {
+			t.Fatalf("unexpected failure message: %s", raw)
+		}
+		events, _ := env.queryAudit("command.completed")
+		requestID := result.StructuredContent["request_id"]
+		matches := 0
+		for _, event := range events {
+			if event.RequestID != nil && *event.RequestID == requestID {
+				matches++
+				if event.ExitCode == nil || *event.ExitCode != code {
+					t.Fatalf("completion exit code: %+v", event)
+				}
+			}
+		}
+		if matches != 1 {
+			t.Fatalf("completion count = %d, want 1", matches)
+		}
 	}
 }
