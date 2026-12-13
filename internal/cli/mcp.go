@@ -608,39 +608,18 @@ func (s *mcpServer) callRunCommand(ctx context.Context, rawArgs json.RawMessage)
 		}, true)
 	}
 
-	secretValues := make([]string, 0, len(redeemed))
-	for _, v := range redeemed {
-		secretValues = append(secretValues, v)
-	}
-	defer clear(secretValues)
-
-	childEnv, err := buildChildEnviron(os.Environ(), plan, redeemed)
-	clear(redeemed)
+	stdoutBuf := &cappedBuffer{limit: maxOut}
+	stderrBuf := &cappedBuffer{limit: maxOut}
+	result, err := runRedeemedCommand(ctx, s.api, ar.ID, plan, redeemed, childCommand{
+		argv: args.Command, workingDir: workingDir, stdin: bytes.NewReader(nil), stdout: stdoutBuf, stderr: stderrBuf,
+	})
 	if err != nil {
 		return newMCPToolResult(map[string]any{
 			"error_code": "env_build_failed",
 			"request_id": ar.ID,
-			"message":    scrubInlineSecrets(err.Error(), secretValues),
+			"message":    result.errorText,
 		}, true)
 	}
-
-	stdoutBuf := &cappedBuffer{limit: maxOut}
-	stderrBuf := &cappedBuffer{limit: maxOut}
-	exitCode, durationMS, startErr := runChildProcessWithDir(
-		ctx,
-		workingDir,
-		args.Command,
-		childEnv,
-		bytes.NewReader(nil),
-		stdoutBuf,
-		stderrBuf,
-		secretValues,
-	)
-
-	// Best-effort completion report (never leaks command output).
-	completeCtx, cancelComplete := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancelComplete()
-	_ = s.api.CompleteAccessRequest(completeCtx, ar.ID, exitCode, durationMS)
 
 	payload := map[string]any{
 		"status":           "completed",
@@ -648,8 +627,8 @@ func (s *mcpServer) callRunCommand(ctx context.Context, rawArgs json.RawMessage)
 		"approval_source":  approvalSource,
 		"risk_level":       ar.RiskLevel,
 		"risk_reasons":     ar.RiskReasons,
-		"exit_code":        exitCode,
-		"duration_ms":      durationMS,
+		"exit_code":        result.exitCode,
+		"duration_ms":      result.durationMS,
 		"stdout":           stdoutBuf.String(),
 		"stderr":           stderrBuf.String(),
 		"stdout_truncated": stdoutBuf.truncated,
@@ -660,15 +639,15 @@ func (s *mcpServer) callRunCommand(ctx context.Context, rawArgs json.RawMessage)
 		payload["lease_expires_at"] = ar.Grant.ExpiresAt.UTC().Format(time.RFC3339)
 	}
 
-	if startErr != nil {
+	if result.startErr != nil {
 		payload["status"] = "failed"
 		payload["error_code"] = "exec_failed"
-		payload["message"] = scrubInlineSecrets(startErr.Error(), secretValues)
+		payload["message"] = result.errorText
 		return newMCPToolResult(payload, true)
 	}
-	if exitCode != 0 {
+	if result.exitCode != 0 {
 		payload["error_code"] = "command_failed"
-		payload["message"] = fmt.Sprintf("command exited with status %d", exitCode)
+		payload["message"] = fmt.Sprintf("command exited with status %d", result.exitCode)
 		return newMCPToolResult(payload, true)
 	}
 	return newMCPToolResult(payload, false)

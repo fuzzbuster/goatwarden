@@ -133,37 +133,64 @@ func executeRun(cmd *cobra.Command, args []string, opts *runOptions) error {
 		return err
 	}
 
-	secretValues := make([]string, 0, len(redeemed))
-	for _, v := range redeemed {
-		secretValues = append(secretValues, v)
-	}
-
-	childEnv, err := buildChildEnviron(os.Environ(), plan, redeemed)
+	result, err := runRedeemedCommand(ctx, api, ar.ID, plan, redeemed, childCommand{
+		argv: commandArgv, stdin: stdin, stdout: stdout, stderr: stderr,
+	})
 	if err != nil {
-		clear(redeemed)
 		return err
 	}
-	clear(redeemed)
-
-	exitCode, durationMS, startErr := runChildProcess(ctx, commandArgv, childEnv, stdin, stdout, stderr, secretValues)
-	clear(secretValues)
-
-	// Best-effort completion report (never overrides child exit code).
-	completeCtx, cancelComplete := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancelComplete()
-	_ = api.CompleteAccessRequest(completeCtx, ar.ID, exitCode, durationMS)
-
-	if startErr != nil {
-		return startErr
+	if result.startErr != nil {
+		return result.startErr
 	}
-	if exitCode != 0 {
+	if result.exitCode != 0 {
 		return &ExitError{
-			Code:   exitCode,
-			Msg:    fmt.Sprintf("command exited with status %d", exitCode),
+			Code:   result.exitCode,
+			Msg:    fmt.Sprintf("command exited with status %d", result.exitCode),
 			Silent: true,
 		}
 	}
 	return nil
+}
+
+type childCommand struct {
+	argv       []string
+	workingDir string
+	stdin      io.Reader
+	stdout     io.Writer
+	stderr     io.Writer
+}
+
+type commandResult struct {
+	exitCode   int
+	durationMS int64
+	startErr   error
+	errorText  string
+}
+
+func runRedeemedCommand(ctx context.Context, api *brokerAPI, requestID string, plan *envPlan, redeemed map[string]string, command childCommand) (commandResult, error) {
+	secretValues := make([]string, 0, len(redeemed))
+	for _, value := range redeemed {
+		secretValues = append(secretValues, value)
+	}
+	defer clear(secretValues)
+
+	childEnv, err := buildChildEnviron(os.Environ(), plan, redeemed)
+	clear(redeemed)
+	if err != nil {
+		return commandResult{errorText: scrubInlineSecrets(err.Error(), secretValues)}, err
+	}
+	result := commandResult{}
+	result.exitCode, result.durationMS, result.startErr = runChildProcessWithDir(
+		ctx, command.workingDir, command.argv, childEnv, command.stdin, command.stdout, command.stderr, secretValues,
+	)
+	if result.startErr != nil {
+		result.errorText = scrubInlineSecrets(result.startErr.Error(), secretValues)
+	}
+
+	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = api.CompleteAccessRequest(completeCtx, requestID, result.exitCode, result.durationMS)
+	return result, nil
 }
 
 func waitForApproval(

@@ -30,7 +30,6 @@ type approvalsPageData struct {
 	basePageData
 	Status    string
 	Approvals []approvalItemVM
-	NowUTC    time.Time
 }
 
 type approvalDetailPageData struct {
@@ -71,7 +70,6 @@ func (u *UI) handleApprovalsList(c echo.Context) error {
 		},
 		Status:    status,
 		Approvals: items,
-		NowUTC:    now,
 	}
 
 	if isHTMXRequest(c) {
