@@ -312,18 +312,6 @@ type childSignal struct{ os.Signal }
 
 func (s childSignal) Error() string { return s.String() }
 
-func runChildProcess(
-	ctx context.Context,
-	commandArgv []string,
-	childEnv []string,
-	stdin io.Reader,
-	stdout io.Writer,
-	stderr io.Writer,
-	secretValues []string,
-) (exitCode int, durationMS int64, startErr error) {
-	return runChildProcessWithDir(ctx, "", commandArgv, childEnv, stdin, stdout, stderr, secretValues)
-}
-
 func runChildProcessWithDir(
 	ctx context.Context,
 	workingDir string,

@@ -73,3 +73,37 @@ go test -race -count=1 ./...
 - Sequence Work into Verifiable Units 把执行、字段、策略和列表分别归档并验证，再做汇总验证。
 - Explain the Number 要求五组交错、完整输出、查询和错误计数，拒绝对小列表宣称提速。
 - Prove It Works 要求真实子进程、真实 Provider 容器和已保存日志，拒绝把静态接口参数视为实际安全效果。
+
+## 重构后的遗留清理（2026-12-13）
+
+目标是删除已经失去消费者的遗留代码，保留安全边界和业务行为。本节是上一轮之后的独立清理，不改写上文的性能、真实 Provider E2E 或测试版本。
+
+本轮收尾的分配检查原始输出如下。完整 prepare 输出保存在 `/tmp/goatwarden-legacy-evidence/prepare-final.log`。
+
+```jsonl
+{"allocation_check": {"items": 1, "measured": 0, "excluded": [{"id": "allocation-1", "status": "not_applicable", "source": "a9cfebb:internal/cli/run.go:315", "reason": "Deleted function only forwards unchanged arguments with a constant empty workingDir; runChildProcessWithDir body is unchanged and no allocation or capacity expression was edited."}], "pending": 0}}
+{"allocation_inputs": "complete", "items": 1}
+```
+
+| 删除项 | 调用证据和影响 | 验证与恢复 |
+| --- | --- | --- |
+| `runChildProcess`，12 行 | 生产已直接调用 `runChildProcessWithDir`。唯一消费者为取消测试；将测试迁移到同一实现，显式传入原包装固定的空目录，其他实参与断言逐字不变。 | 真实子进程取消测试通过，保留 SIGKILL、退出码及退出时限断言。回滚本次提交同时恢复包装和旧测试调用。 |
+| `internal/ent/enttest`、`internal/ent/hook`、`internal/ent/runtime`，329 行 | 没有生产或实际测试消费者。第三包只含版本元数据，唯一引用来自一并删除的 enttest。15 个实际程序及测试包的依赖图共 567 项，三个包均不可达。 | 全仓 race、生产构建、vet 通过。回滚本次提交恢复三个文件，无数据库或依赖变更。 |
+
+五个源码与测试文件共删除 342 行、新增 1 行，净减少 341 行；旧包装由 1 个变为 0 个，未使用辅助包由 3 个变为 0 个。没有新增抽象、规则或依赖。本轮未测性能，不能据此宣称延迟、构建速度或二进制体积改善；可靠性证据是既有行为验证通过。维护上减少一个调用层和三个无消费者包。
+
+保留 `internal/ent/runtime.go` 的实际初始化、schema、migrate、CRUD、`BuildServer` 装配测试入口和安全测试辅助函数。独立扫描没有发现其他确证可删的手写函数或内部包。导入证据见 `/tmp/goatwarden-legacy-evidence/imports.txt`，独立静态审查见 `/tmp/goatwarden-legacy-evidence/review.md`，未发现确定回归。
+
+本轮实际执行在隔离工作区 `/tmp/goatwarden-legacy-cleanup-20261213`，身份为基线 `a9cfebb63d65746f7cafaa774a0af1dc0f0ffabf` 加未提交源码差异，源码 diff SHA-256 为 `0e74ab164d06ffb4b53d948653eadb33cbc27865b5ec34a714f87b416ea809e8`。提交前已逐个核对当前源码和测试哈希与执行回执一致，不能把这些执行改写为提交后重新运行。
+
+| 实际检查 | 结果与执行回执 |
+| --- | --- |
+| `go test -race -count=1 -json -coverprofile=… ./...` | 退出 0，137 个顶层测试、430 个含子测试的 pass 事件，无 fail 或 skip；执行 `ebb007cf-b2e1-4202-bdc3-f738130fe28c`。 |
+| `CGO_ENABLED=0 go build -o /tmp/goatwarden-legacy-evidence/goatwarden ./cmd/goatwarden` 与 `go vet ./...` | 均退出 0；执行 `ba659e5c-fcd5-4009-9dde-d5ec764aae4c`。 |
+| 取消用例定向复验与分配不适用判定 | 用例通过，实际耗时 2.01 秒；执行 `ffff59e7-d8a8-49a0-9dae-2dc8a8c75dbf`，分配检查 pending 为 0。 |
+
+以上回执位于 `/tmp/unit_test/fuzzbuster/goatwarden/cc8d4c9e-92c9-4b13-810b-c175f9fd6fa1/run/<执行编号>/`。正式单测报告已经 published，只有本轮迁移的 1 个用例计入修改统计，1 pass、0 fail/error/skipped，`internal/cli/run.go` 的全仓 profile 覆盖率为 84.1%。报告位于同一 trigger 的 `artifact/test_report.json` 与 `artifact/ut_test_report.md`。
+
+Ent 默认模板在重新生成时会恢复三个辅助包。本次没有为阻止再生成新增配置或流程；未来实际需要生成时，应重新核对使用范围。回滚仅需 revert 本次清理提交。
+
+Laziness Protocol 将删除限定为有调用证据的最小范围；Migrate Callers Then Delete Legacy APIs 使唯一测试调用与旧包装在同一批迁移；Prove It Works 要求真实取消行为、构建、race、vet 和源码哈希相互对应。

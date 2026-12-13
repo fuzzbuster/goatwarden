@@ -9,3 +9,5 @@ ts	phase	decision	why	evidence	result
 2026-12-13T07:15:42Z	measurement	拒绝在已有测量结果目录上重跑	避免失败重跑留下旧results.json与新日志混用	.scratch/architecture-simplification/compare.py; results.json SHA256前后相同	非空输出目录退出2且未改旧结果
 2026-12-13T07:16:50Z	e2e	8组真实Vaultwarden E2EE和TOTP检查通过并清理测试栈	保留两种Provider的真实取值、密码学及无明文持久化行为	35de106; /tmp/goatwarden-refactor-20261213/e2e-vaultwarden.log; receipts.json:19279	退出0且自建容器已移除
 2026-12-13T07:16:50Z	fixture	说明同一输入指同一逻辑时间，SQL时间表示转成UTC	修正夹具的表示不能改写成原始字节未变	d970b56; receipts.json; request_list_test.go	原失败保留，逻辑期望未放宽
+2026-12-13T07:47:20Z	legacy-cleanup	删除旧执行包装和三个无消费者的Ent辅助包	生产直接执行新函数，唯一旧测试同步迁移；依赖图不可达	a9cfebb; /tmp/goatwarden-legacy-evidence/imports.txt; /tmp/goatwarden-legacy-evidence/review.md	源码净删341行；保留实际runtime初始化、迁移和CRUD
+2026-12-13T07:47:20Z	verification	遗留清理通过全仓race、生产构建、vet与独立审查	证据绑定基线加工作区差异，提交前哈希核对一致	cc8d4c9e-92c9-4b13-810b-c175f9fd6fa1; ebb007cf-b2e1-4202-bdc3-f738130fe28c; ba659e5c-fcd5-4009-9dde-d5ec764aae4c; ffff59e7-d8a8-49a0-9dae-2dc8a8c75dbf	全部退出0，正式单测报告published；未重跑Provider E2E或性能

@@ -24,7 +24,7 @@ func TestRunChildProcessCancellationStopsUnresponsiveChild(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	exitCode, _, err := runChildProcess(ctx,
+	exitCode, _, err := runChildProcessWithDir(ctx, "",
 		[]string{"/bin/sh", "-c", `trap '' TERM; printf 'ready\n'; exec sleep 12`},
 		nil, nil, cancelOnOutput{cancel}, io.Discard, nil,
 	)
