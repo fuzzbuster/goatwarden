@@ -1,0 +1,11 @@
+ts	phase	decision	why	evidence	result
+2026-12-13T06:57:57Z	frame	固定基线80ae570并分配独立工作区	保留当前TOTP实现并隔离并行修改	80ae570; git worktree list	基线全仓测试通过
+2026-12-13T07:06:19Z	fixture	将列表测试夹具的完成与撤销时间转成UTC后写入	原夹具绕过真实CAS写入的UTC规范化导致SQLite解析失败	/tmp/unit_test/fuzzbuster/goatwarden/018b0aa8-6deb-422c-a4b6-6ce5b8bba904/run/d94f27d3-1939-4224-9036-c91e55288e1b/output.log; internal/store/entstore/repo.go:CASRevokeGrant	保留初始失败并复验同一输入
+2026-12-13T07:11:29Z	verification	汇总重构通过全仓测试、vet和race	实际执行、退出与授权行为必须保留	d970b56; CGO_ENABLED=0 go test -count=1 ./...; go vet ./...; go test -race -count=1 ./...	全部通过
+2026-12-13T07:11:29Z	scope	保留Infisical适配器并修正JIT描述	当前官方legacy项目路径也会忽略隐藏值参数，无法按版本保证替代	/tmp/goatwarden-refactor-20261213/infisical-scope.md; 566dbf8	读取范围仍需单独实测迁移
+2026-12-13T07:13:00Z	measurement	100条审批HTTP延迟中位数3.248ms降到0.961ms	五组交错测量完整响应相等，实际SQL270次降到9次	/tmp/goatwarden-refactor-20261213/measure/results.json; /tmp/goatwarden-refactor-20261213/measure/A.cpu.txt	90个工作量样本零错误，0/1条不宣称提速
+2026-12-13T07:14:52Z	e2e	16组真实Infisical E2E全部通过并清理自建栈	验证容器、CLI、Web、MCP、授权和无秘密落盘行为	35de106; /tmp/goatwarden-refactor-20261213/e2e-infisical.log	退出0且自建容器已移除
+2026-12-13T07:15:42Z	verification	补充基线、全仓检查与两种真实E2E的原始执行回执	先前行只引用命令与SHA，现补齐可定位的完成状态和退出码	/tmp/goatwarden-refactor-20261213/receipts.json; active transcript 01a26dba-7426-7933-bb08-edcba2ae4305	82255、27939、24106、19279均退出0
+2026-12-13T07:15:42Z	measurement	拒绝在已有测量结果目录上重跑	避免失败重跑留下旧results.json与新日志混用	.scratch/architecture-simplification/compare.py; results.json SHA256前后相同	非空输出目录退出2且未改旧结果
+2026-12-13T07:16:50Z	e2e	8组真实Vaultwarden E2EE和TOTP检查通过并清理测试栈	保留两种Provider的真实取值、密码学及无明文持久化行为	35de106; /tmp/goatwarden-refactor-20261213/e2e-vaultwarden.log; receipts.json:19279	退出0且自建容器已移除
+2026-12-13T07:16:50Z	fixture	说明同一输入指同一逻辑时间，SQL时间表示转成UTC	修正夹具的表示不能改写成原始字节未变	d970b56; receipts.json; request_list_test.go	原失败保留，逻辑期望未放宽

@@ -1,0 +1,1311 @@
+{
+  "revisions": {
+    "A": "80ae5702209bed78bce546cc18ead0b2c07cc7a1",
+    "B": "35de106fdc248d10ffef6b1ad11f894ecbb0218d"
+  },
+  "fixture_sha256": {
+    "internal/provider/bitwarden/field_contract_test.go": "a06cda896272a3775e42fec97dd0561d2ede19f9a8500c3478f455a932e7df7d",
+    "internal/provider/bitwarden/provider_test.go": "82fad9aae0884e92b1e067dbddc47ade5f589c3a64a24607dcecab90037277aa",
+    "internal/cli/mcp_test.go": "d1d0d314bc03ee27d2e47dfa523f119c9b373650b1bd5f81b8a2a70c821f7464",
+    "internal/store/entstore/request_list_test.go": "489abe1d578e1708a9d493f4c2e6dea36a6b83a5e46ff96704dc1c0795031ab1"
+  },
+  "samples_per_side": 5,
+  "order": "A1,B1,A2,B2,...",
+  "benchtime": "200ms",
+  "summary": [
+    {
+      "benchmark": "BenchmarkListAccessRequests/rows=0",
+      "A": {
+        "ns/op": {
+          "median": 20545.0,
+          "min": 19374.0,
+          "max": 22934.0
+        },
+        "completed/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "grants/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "reasons/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "revoked-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "rows/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "B/op": {
+          "median": 9360.0,
+          "min": 9360.0,
+          "max": 9361.0
+        },
+        "allocs/op": {
+          "median": 172.0,
+          "min": 172.0,
+          "max": 172.0
+        }
+      },
+      "B": {
+        "ns/op": {
+          "median": 19835.0,
+          "min": 19169.0,
+          "max": 20734.0
+        },
+        "completed/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "grants/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "reasons/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "revoked-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "rows/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "B/op": {
+          "median": 9408.0,
+          "min": 9408.0,
+          "max": 9409.0
+        },
+        "allocs/op": {
+          "median": 173.0,
+          "min": 173.0,
+          "max": 173.0
+        }
+      }
+    },
+    {
+      "benchmark": "BenchmarkListAccessRequests/rows=1",
+      "A": {
+        "ns/op": {
+          "median": 79757.0,
+          "min": 74740.0,
+          "max": 84259.0
+        },
+        "completed/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "grants/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "queries/op": {
+          "median": 5.0,
+          "min": 5.0,
+          "max": 5.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "reasons/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "revoked-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "rows/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "B/op": {
+          "median": 27481.0,
+          "min": 27466.0,
+          "max": 27489.0
+        },
+        "allocs/op": {
+          "median": 644.0,
+          "min": 644.0,
+          "max": 644.0
+        }
+      },
+      "B": {
+        "ns/op": {
+          "median": 80079.0,
+          "min": 79646.0,
+          "max": 84637.0
+        },
+        "completed/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "grants/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "queries/op": {
+          "median": 5.0,
+          "min": 5.0,
+          "max": 5.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "reasons/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "revoked-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "rows/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "B/op": {
+          "median": 27712.0,
+          "min": 27692.0,
+          "max": 27727.0
+        },
+        "allocs/op": {
+          "median": 650.0,
+          "min": 650.0,
+          "max": 650.0
+        }
+      }
+    },
+    {
+      "benchmark": "BenchmarkListAccessRequests/rows=100",
+      "A": {
+        "ns/op": {
+          "median": 3084467.0,
+          "min": 2872197.0,
+          "max": 3386285.0
+        },
+        "completed/op": {
+          "median": 33.0,
+          "min": 33.0,
+          "max": 33.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "grants/op": {
+          "median": 67.0,
+          "min": 67.0,
+          "max": 67.0
+        },
+        "matched-queries/op": {
+          "median": 33.0,
+          "min": 33.0,
+          "max": 33.0
+        },
+        "max-supplement-args": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "queries/op": {
+          "median": 269.0,
+          "min": 269.0,
+          "max": 269.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "reasons/op": {
+          "median": 67.0,
+          "min": 67.0,
+          "max": 67.0
+        },
+        "revoked-queries/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "rows/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "B/op": {
+          "median": 960043.0,
+          "min": 959224.0,
+          "max": 960810.0
+        },
+        "allocs/op": {
+          "median": 23587.0,
+          "min": 23586.0,
+          "max": 23588.0
+        }
+      },
+      "B": {
+        "ns/op": {
+          "median": 733888.0,
+          "min": 694353.0,
+          "max": 784272.0
+        },
+        "completed/op": {
+          "median": 33.0,
+          "min": 33.0,
+          "max": 33.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "grants/op": {
+          "median": 67.0,
+          "min": 67.0,
+          "max": 67.0
+        },
+        "matched-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "max-supplement-args": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "queries/op": {
+          "median": 8.0,
+          "min": 8.0,
+          "max": 8.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "reasons/op": {
+          "median": 67.0,
+          "min": 67.0,
+          "max": 67.0
+        },
+        "revoked-queries/op": {
+          "median": 2.0,
+          "min": 2.0,
+          "max": 2.0
+        },
+        "rows/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "B/op": {
+          "median": 417914.0,
+          "min": 417607.0,
+          "max": 417952.0
+        },
+        "allocs/op": {
+          "median": 8856.0,
+          "min": 8856.0,
+          "max": 8856.0
+        }
+      }
+    },
+    {
+      "benchmark": "BenchmarkListApprovals/rows=0",
+      "A": {
+        "ns/op": {
+          "median": 31384.0,
+          "min": 29973.0,
+          "max": 32178.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "grants/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "queries/op": {
+          "median": 2.0,
+          "min": 2.0,
+          "max": 2.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "revoked-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "rows/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "B/op": {
+          "median": 13480.0,
+          "min": 13480.0,
+          "max": 13480.0
+        },
+        "allocs/op": {
+          "median": 258.0,
+          "min": 258.0,
+          "max": 258.0
+        }
+      },
+      "B": {
+        "ns/op": {
+          "median": 31279.0,
+          "min": 30301.0,
+          "max": 32255.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "grants/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "queries/op": {
+          "median": 2.0,
+          "min": 2.0,
+          "max": 2.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "revoked-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "rows/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "B/op": {
+          "median": 13528.0,
+          "min": 13528.0,
+          "max": 13528.0
+        },
+        "allocs/op": {
+          "median": 259.0,
+          "min": 259.0,
+          "max": 259.0
+        }
+      }
+    },
+    {
+      "benchmark": "BenchmarkListApprovals/rows=1",
+      "A": {
+        "ns/op": {
+          "median": 91340.0,
+          "min": 86983.0,
+          "max": 98445.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "grants/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "queries/op": {
+          "median": 6.0,
+          "min": 6.0,
+          "max": 6.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "revoked-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "rows/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "B/op": {
+          "median": 32116.0,
+          "min": 32102.0,
+          "max": 32125.0
+        },
+        "allocs/op": {
+          "median": 733.0,
+          "min": 733.0,
+          "max": 733.0
+        }
+      },
+      "B": {
+        "ns/op": {
+          "median": 90385.0,
+          "min": 87370.0,
+          "max": 91386.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "grants/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "queries/op": {
+          "median": 6.0,
+          "min": 6.0,
+          "max": 6.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "revoked-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "rows/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "B/op": {
+          "median": 32322.0,
+          "min": 32320.0,
+          "max": 32347.0
+        },
+        "allocs/op": {
+          "median": 739.0,
+          "min": 739.0,
+          "max": 739.0
+        }
+      }
+    },
+    {
+      "benchmark": "BenchmarkListApprovals/rows=100",
+      "A": {
+        "ns/op": {
+          "median": 3099059.0,
+          "min": 2968288.0,
+          "max": 5133526.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "grants/op": {
+          "median": 67.0,
+          "min": 67.0,
+          "max": 67.0
+        },
+        "matched-queries/op": {
+          "median": 33.0,
+          "min": 33.0,
+          "max": 33.0
+        },
+        "max-supplement-args": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "queries/op": {
+          "median": 270.0,
+          "min": 270.0,
+          "max": 270.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "revoked-queries/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "rows/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "B/op": {
+          "median": 1008472.0,
+          "min": 1008071.0,
+          "max": 1008857.0
+        },
+        "allocs/op": {
+          "median": 23842.0,
+          "min": 23841.0,
+          "max": 23842.0
+        }
+      },
+      "B": {
+        "ns/op": {
+          "median": 750300.0,
+          "min": 700269.0,
+          "max": 801335.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "grants/op": {
+          "median": 67.0,
+          "min": 67.0,
+          "max": 67.0
+        },
+        "matched-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "max-supplement-args": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "queries/op": {
+          "median": 9.0,
+          "min": 9.0,
+          "max": 9.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "revoked-queries/op": {
+          "median": 2.0,
+          "min": 2.0,
+          "max": 2.0
+        },
+        "rows/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "B/op": {
+          "median": 466356.0,
+          "min": 466057.0,
+          "max": 466461.0
+        },
+        "allocs/op": {
+          "median": 9111.0,
+          "min": 9110.0,
+          "max": 9111.0
+        }
+      }
+    },
+    {
+      "benchmark": "BenchmarkListApprovalsHTTP/rows=0",
+      "A": {
+        "ns/op": {
+          "median": 36029.0,
+          "min": 33956.0,
+          "max": 41175.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "queries/op": {
+          "median": 2.0,
+          "min": 2.0,
+          "max": 2.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "response-bytes/op": {
+          "median": 17.0,
+          "min": 17.0,
+          "max": 17.0
+        },
+        "revoked-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "rows/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "B/op": {
+          "median": 20940.0,
+          "min": 20938.0,
+          "max": 20940.0
+        },
+        "allocs/op": {
+          "median": 288.0,
+          "min": 288.0,
+          "max": 288.0
+        }
+      },
+      "B": {
+        "ns/op": {
+          "median": 34969.0,
+          "min": 34665.0,
+          "max": 53177.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "queries/op": {
+          "median": 2.0,
+          "min": 2.0,
+          "max": 2.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "response-bytes/op": {
+          "median": 17.0,
+          "min": 17.0,
+          "max": 17.0
+        },
+        "revoked-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "rows/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "B/op": {
+          "median": 20989.0,
+          "min": 20985.0,
+          "max": 20991.0
+        },
+        "allocs/op": {
+          "median": 289.0,
+          "min": 289.0,
+          "max": 289.0
+        }
+      }
+    },
+    {
+      "benchmark": "BenchmarkListApprovalsHTTP/rows=1",
+      "A": {
+        "ns/op": {
+          "median": 97758.0,
+          "min": 90862.0,
+          "max": 145196.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "queries/op": {
+          "median": 6.0,
+          "min": 6.0,
+          "max": 6.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "response-bytes/op": {
+          "median": 725.0,
+          "min": 725.0,
+          "max": 725.0
+        },
+        "revoked-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "rows/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "B/op": {
+          "median": 40483.0,
+          "min": 40464.0,
+          "max": 40505.0
+        },
+        "allocs/op": {
+          "median": 763.0,
+          "min": 763.0,
+          "max": 764.0
+        }
+      },
+      "B": {
+        "ns/op": {
+          "median": 98542.0,
+          "min": 91251.0,
+          "max": 99808.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "matched-queries/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max-supplement-args": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "queries/op": {
+          "median": 6.0,
+          "min": 6.0,
+          "max": 6.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "response-bytes/op": {
+          "median": 725.0,
+          "min": 725.0,
+          "max": 725.0
+        },
+        "revoked-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "rows/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "B/op": {
+          "median": 40695.0,
+          "min": 40657.0,
+          "max": 40715.0
+        },
+        "allocs/op": {
+          "median": 769.0,
+          "min": 769.0,
+          "max": 770.0
+        }
+      }
+    },
+    {
+      "benchmark": "BenchmarkListApprovalsHTTP/rows=100",
+      "A": {
+        "ns/op": {
+          "median": 3248318.0,
+          "min": 3032423.0,
+          "max": 3436200.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "matched-queries/op": {
+          "median": 33.0,
+          "min": 33.0,
+          "max": 33.0
+        },
+        "max-supplement-args": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "queries/op": {
+          "median": 270.0,
+          "min": 270.0,
+          "max": 270.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "response-bytes/op": {
+          "median": 57792.0,
+          "min": 57792.0,
+          "max": 57792.0
+        },
+        "revoked-queries/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "rows/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "B/op": {
+          "median": 1270385.0,
+          "min": 1269071.0,
+          "max": 1277757.0
+        },
+        "allocs/op": {
+          "median": 23901.0,
+          "min": 23899.0,
+          "max": 23902.0
+        }
+      },
+      "B": {
+        "ns/op": {
+          "median": 961000.0,
+          "min": 858919.0,
+          "max": 1399373.0
+        },
+        "errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "execs/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "extras-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "matched-queries/op": {
+          "median": 1.0,
+          "min": 1.0,
+          "max": 1.0
+        },
+        "max-supplement-args": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "queries/op": {
+          "median": 9.0,
+          "min": 9.0,
+          "max": 9.0
+        },
+        "query-errors/op": {
+          "median": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "response-bytes/op": {
+          "median": 57792.0,
+          "min": 57792.0,
+          "max": 57792.0
+        },
+        "revoked-queries/op": {
+          "median": 2.0,
+          "min": 2.0,
+          "max": 2.0
+        },
+        "rows/op": {
+          "median": 100.0,
+          "min": 100.0,
+          "max": 100.0
+        },
+        "B/op": {
+          "median": 630256.0,
+          "min": 623574.0,
+          "max": 631181.0
+        },
+        "allocs/op": {
+          "median": 9154.0,
+          "min": 9153.0,
+          "max": 9154.0
+        }
+      }
+    }
+  ],
+  "limits": "HTTP uses the real auth/router/service/JSON handler with httptest; excludes network and HTML rendering."
+}

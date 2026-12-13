@@ -20,6 +20,8 @@ if args.samples < 5:
     parser.error('use at least five alternating samples per revision')
 repo = Path(__file__).resolve().parents[2]
 output = args.output.resolve()
+if output.exists() and (not output.is_dir() or any(output.iterdir())):
+    parser.error('use a new or empty output directory')
 output.mkdir(parents=True, exist_ok=True)
 
 def run(command, cwd, logfile):
