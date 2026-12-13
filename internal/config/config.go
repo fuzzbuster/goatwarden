@@ -733,7 +733,10 @@ func (c *Config) validateBitwardenProvider() error {
 		}
 		switch mode {
 		case "item":
-			if err := validateBitwardenItemField(ns.Field); err != nil {
+			if err := provider.ValidateBitwardenItemField(ns.Field); err != nil {
+				if err == provider.ErrUnsupportedBitwardenItemField {
+					err = fmt.Errorf("unsupported value %q (expected auto, password, username, notes, uri, totp, or field:<name>)", ns.Field)
+				}
 				return fmt.Errorf("provider.namespaces[%q].field: %w", name, err)
 			}
 		case "fields":
@@ -748,23 +751,4 @@ func (c *Config) validateBitwardenProvider() error {
 		}
 	}
 	return nil
-}
-
-func validateBitwardenItemField(raw string) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
-	}
-	lower := strings.ToLower(trimmed)
-	switch lower {
-	case "auto", "password", "username", "notes", "uri", "totp":
-		return nil
-	}
-	if strings.HasPrefix(lower, "field:") {
-		if strings.TrimSpace(trimmed[len("field:"):]) == "" {
-			return fmt.Errorf("field: prefix requires a custom field name")
-		}
-		return nil
-	}
-	return fmt.Errorf("unsupported value %q (expected auto, password, username, notes, uri, totp, or field:<name>)", raw)
 }

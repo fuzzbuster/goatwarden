@@ -178,7 +178,10 @@ func normalizeAndValidateNamespace(name string, ns NamespaceConfig) (NamespaceCo
 	}
 	switch out.Mode {
 	case ModeItem:
-		if err := validateItemField(out.Field); err != nil {
+		if err := provider.ValidateBitwardenItemField(out.Field); err != nil {
+			if err == provider.ErrUnsupportedBitwardenItemField {
+				err = fmt.Errorf("unsupported item field %q", out.Field)
+			}
 			return NamespaceConfig{}, fmt.Errorf("namespace %q: %w", name, err)
 		}
 	case ModeFields:
@@ -192,24 +195,6 @@ func normalizeAndValidateNamespace(name string, ns NamespaceConfig) (NamespaceCo
 		return NamespaceConfig{}, fmt.Errorf("namespace %q: unsupported mode %q", name, ns.Mode)
 	}
 	return out, nil
-}
-
-func validateItemField(raw string) error {
-	if raw == "" {
-		return nil
-	}
-	lower := strings.ToLower(raw)
-	switch lower {
-	case "auto", "password", "username", "notes", "uri", "totp":
-		return nil
-	}
-	if strings.HasPrefix(lower, "field:") {
-		if strings.TrimSpace(raw[len("field:"):]) == "" {
-			return fmt.Errorf("field: prefix requires a custom field name")
-		}
-		return nil
-	}
-	return fmt.Errorf("unsupported item field %q", raw)
 }
 
 // Close zeroes in-memory derived symmetric keys held by the provider.

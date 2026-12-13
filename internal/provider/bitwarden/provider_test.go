@@ -409,6 +409,9 @@ func TestBitwardenProviderAPIKeyFolderCollectionFieldsAndPreloginFallback(t *tes
 			"dev":          {Folder: "dev", Mode: bitwarden.ModeItem},
 			"dev/user":     {FolderID: "folder-dev", Mode: bitwarden.ModeItem, Field: "username"},
 			"dev/custom":   {FolderID: "folder-dev", Mode: bitwarden.ModeItem, Field: "field:API_TOKEN"},
+			"dev/mixed":    {FolderID: "folder-dev", Mode: bitwarden.ModeItem, Field: " \tFiElD: API_TOKEN \n"},
+			"dev/lower":    {FolderID: "folder-dev", Mode: bitwarden.ModeItem, Field: "field:api_token"},
+			"dev/password": {FolderID: "folder-dev", Mode: bitwarden.ModeItem, Field: " \tPaSsWoRd\n"},
 			"prod/billing": {OrganizationID: fx.orgID, Collection: "prod-billing", Mode: bitwarden.ModeItem},
 			"app/env":      {Folder: "app-config", Item: "backend-env", Mode: bitwarden.ModeFields},
 		},
@@ -448,6 +451,17 @@ func TestBitwardenProviderAPIKeyFolderCollectionFieldsAndPreloginFallback(t *tes
 	customVals, err := p.FetchSecrets(ctx, "dev/custom", []string{"DB_PASSWORD"})
 	if err != nil || customVals["DB_PASSWORD"] != "tok_custom_999" {
 		t.Fatalf("dev/custom fetch = %v, err=%v", customVals, err)
+	}
+	mixedVals, err := p.FetchSecrets(ctx, "dev/mixed", []string{"DB_PASSWORD"})
+	if err != nil || len(mixedVals) != 1 || mixedVals["DB_PASSWORD"] != "tok_custom_999" {
+		t.Fatalf("dev/mixed fetch = %v, err=%v", mixedVals, err)
+	}
+	if _, err := p.FetchSecrets(ctx, "dev/lower", []string{"DB_PASSWORD"}); err == nil || err.Error() != `bitwarden namespace "dev/lower" key "DB_PASSWORD": custom field "api_token" not found on cipher` {
+		t.Fatalf("expected case sensitive custom field lookup, got %v", err)
+	}
+	passwordVals, err := p.FetchSecrets(ctx, "dev/password", []string{"DB_PASSWORD"})
+	if err != nil || len(passwordVals) != 1 || passwordVals["DB_PASSWORD"] != "pg_secret_123" {
+		t.Fatalf("dev/password fetch = %v, err=%v", passwordVals, err)
 	}
 
 	// 4. Organization Collection with RSA-OAEP org key + per-cipher key.
