@@ -142,25 +142,13 @@ func (s *Service) RevokeLease(ctx context.Context, grantID, approverID, clientIP
 	return &view, nil
 }
 
-func (s *Service) evaluatePolicyDetail(input policy.EvalInput) policy.EvalResult {
-	if de, ok := s.policy.(policy.DetailEvaluator); ok {
-		return de.EvaluateDetail(input)
-	}
-	d := s.policy.Evaluate(input)
-	reqRisk, _ := risk.ParseLevel(input.RiskLevel)
-	return policy.EvalResult{
-		Decision:   d,
-		AllowLease: d != policy.DecisionDeny && reqRisk != risk.LevelHigh,
-	}
-}
-
 func (s *Service) evaluateRequestLeasePolicy(ar *store.AccessRequest) (allowLease bool, maxLeaseTTL time.Duration) {
 	agCtx := policy.AgentContext{ID: ar.AgentID}
 	if ar.Agent != nil {
 		agCtx.Name = ar.Agent.Name
 		agCtx.Tags = ar.Agent.Tags
 	}
-	res := s.evaluatePolicyDetail(policy.EvalInput{
+	res := s.policy.EvaluateDetail(policy.EvalInput{
 		Agent:      agCtx,
 		SecretRefs: ar.SecretRefs,
 		Mode:       string(ar.Mode),

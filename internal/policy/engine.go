@@ -31,7 +31,6 @@ type Rule struct {
 }
 
 type compiledRule struct {
-	name         string
 	agents       []string
 	agentTags    []string
 	secretRefs   []string
@@ -139,7 +138,6 @@ func compileRule(idx int, r Rule) (compiledRule, error) {
 	}
 
 	return compiledRule{
-		name:         strings.TrimSpace(r.Name),
 		agents:       agents,
 		agentTags:    agentTags,
 		secretRefs:   secretRefs,
@@ -165,15 +163,9 @@ func trimNonEmpty(items []string) []string {
 	return out
 }
 
-// Evaluate evaluates every requested Secret Reference top-to-bottom on first match,
-// falling back to DecisionDeny, and aggregates outcomes with deny-first precedence:
-// deny > require_approval > auto_approve.
-func (e *Engine) Evaluate(input EvalInput) Decision {
-	return e.EvaluateDetail(input).Decision
-}
-
-// EvaluateDetail returns the aggregated Policy Decision together with most-restrictive
-// Lease eligibility constraints across all matched Secret References.
+// EvaluateDetail evaluates each Secret Reference on first match with default deny,
+// aggregates decisions as deny > require_approval > auto_approve, and returns the
+// most restrictive Lease eligibility constraints.
 func (e *Engine) EvaluateDetail(input EvalInput) EvalResult {
 	if e == nil || len(input.SecretRefs) == 0 {
 		return EvalResult{Decision: DecisionDeny, AllowLease: false}

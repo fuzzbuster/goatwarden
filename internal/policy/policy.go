@@ -36,14 +36,8 @@ type EvalInput struct {
 	RiskLevel  string
 }
 
-// Evaluator evaluates an Access Request against configured Policy Rules.
+// Evaluator evaluates Access Requests and Secret Reference discovery against configured Policy Rules.
 type Evaluator interface {
-	Evaluate(input EvalInput) Decision
-	EvaluateDiscovery(agent AgentContext, secretRef string) Decision
-}
-
-// DetailEvaluator is optionally implemented by Evaluators that expose Lease
-// eligibility metadata alongside the core Decision.
-type DetailEvaluator interface {
 	EvaluateDetail(input EvalInput) EvalResult
+	EvaluateDiscovery(agent AgentContext, secretRef string) Decision
 }

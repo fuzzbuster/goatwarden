@@ -103,7 +103,7 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 	assessment := risk.Analyze(input.Mode, input.Command, input.Action)
 	riskLevelStr := string(assessment.Level)
 
-	evalRes := s.evaluatePolicyDetail(policy.EvalInput{
+	evalRes := s.policy.EvaluateDetail(policy.EvalInput{
 		Agent: policy.AgentContext{
 			ID:   ag.ID,
 			Name: ag.Name,
