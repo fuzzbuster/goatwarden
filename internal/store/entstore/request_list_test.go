@@ -1,10 +1,14 @@
 package entstore
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -14,8 +18,10 @@ import (
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
+	"github.com/goatwarden/goatwarden/internal/api"
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/clock"
+	"github.com/goatwarden/goatwarden/internal/config"
 	"github.com/goatwarden/goatwarden/internal/ent"
 	"github.com/goatwarden/goatwarden/internal/provider"
 	"github.com/goatwarden/goatwarden/internal/store"
@@ -549,6 +555,48 @@ func BenchmarkListApprovals(b *testing.B) {
 			b.StopTimer()
 			b.ReportMetric(float64(size), "rows/op")
 			b.ReportMetric(float64(grants)/float64(b.N), "grants/op")
+			b.ReportMetric(0, "errors/op")
+			reportRequestListSQL(b, counter)
+		})
+	}
+}
+
+func BenchmarkListApprovalsHTTP(b *testing.B) {
+	for _, size := range []int{0, 1, 100} {
+		b.Run(fmt.Sprintf("rows=%d", size), func(b *testing.B) {
+			st, counter := newRequestListStore(b)
+			requests := seedRequestListBenchmark(b, st, size)
+			svc, err := broker.New(broker.Options{Store: st, Provider: provider.NewMemoryProvider(nil), Clock: clock.NewFake(requestListNow),
+				Approvers: []config.ApproverConfig{{ID: "bench-approver", Token: "bench-approver-token"}}})
+			if err != nil {
+				b.Fatal(err)
+			}
+			server, err := api.New(svc, api.Options{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			want, err := json.Marshal(struct {
+				Approvals []broker.AccessRequestView `json:"approvals"`
+			}{requestListApprovalExpectations(requests)})
+			if err != nil {
+				b.Fatal(err)
+			}
+			want = append(want, '\n')
+			counter.counts = requestListSQLCounts{}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				request := httptest.NewRequest(http.MethodGet, "/v1/approvals?status=all", nil)
+				request.Header.Set("Authorization", "Bearer bench-approver-token")
+				response := httptest.NewRecorder()
+				server.Handler().ServeHTTP(response, request)
+				if response.Code != http.StatusOK || !bytes.Equal(response.Body.Bytes(), want) {
+					b.Fatalf("HTTP result at iteration %d: status=%d body=%s", i, response.Code, response.Body.String())
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(size), "rows/op")
+			b.ReportMetric(float64(len(want)), "response-bytes/op")
 			b.ReportMetric(0, "errors/op")
 			reportRequestListSQL(b, counter)
 		})
