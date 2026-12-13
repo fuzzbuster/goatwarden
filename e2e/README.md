@@ -29,18 +29,35 @@ What this verifies:
 4. Auto-approved `dev/*` `goatwarden run` with rename mapping, real JIT fetch from Infisical, and raw / URL-encoded / Base64 output scrubbing on `stdout`/`stderr`
 5. `--env-file` (`gw://` template + static vars)
 6. Policy deny (`deny-prod-env-dump` → exit code `77`)
-7. Human-in-the-loop approval: SSE/long-poll → async Standard Webhooks + HMAC-SHA256 delivery → HTMX Web UI CSRF `/login` → link-preview-safe `GET /approvals/{id}` → CSRF `POST /approvals/{id}/approve` → JIT fetch from root & `/billing` folders → special-character scrubbing → `one_shot` Grant replay rejected with HTTP `409`
+7. Human approval through Web UI HTTP forms, including CSRF protection and a link-preview-safe `GET /approvals/{id}`. The receiver verifies both webhook signatures. The CLI waits for the decision, then fetches and scrubs secrets from the root and `/billing` folders. The Broker rejects replay of the `one_shot` Grant with HTTP `409`.
 8. Human denial via `/v1/approvals/{id}/deny` → exit code `77`
 9. Immutable Audit Trail via `/v1/audit` and Web UI `/audit`
 10. Command Risk Scorer & `max_risk: low` automatic escalation from `auto_approve` to `pending`
 11. Reusable Lease Grants via `goatwarden approve` / `admin leases` / Web UI `/leases`: interpreter default `exact:` scope, instant Lease auto-reuse, `max_uses` exhaustion, risk-escalation blocking on broad `cmd:python3` Leases, and immediate revocation
 12. Bidirectional Standard Webhooks (`/v1/callbacks/webhook`): endpoint challenge handshake, invalid signature `401`, unmapped user `403`, signed approval `200`, replay `409`, and terminal `access_request.approved` delivery linked via `original_webhook_id`
-13. Agent-native stdio MCP Server (`goatwarden mcp`): `initialize`, `goatwarden_list_secrets`, `goatwarden_run_command` with `working_dir` and relative `env_files` (with output scrubbing and token isolation), `goatwarden_check_request`, `goatwarden_list_leases`, and structured `policy_denied` guidance
-14. Tamper-evident Audit SHA-256 hash chain verification (`GET /v1/audit/verify`)
-15. Zero secrets at rest in raw SQLite files (`goatwarden.db`, `-wal`, `-shm`) and Broker container `debug` logs
-16. Immediate Agent revocation via `goatwarden admin agents revoke`
+13. Stdio MCP initialization, secret discovery, request status, and Lease listing. Command execution covers `working_dir` and relative `env_files`, output scrubbing, token isolation, and structured `policy_denied` errors. A child that exits with code `42` returns scrubbed output and produces one matching `command.completed` Audit Event.
+14. One-shot Grant recovery during a real Infisical outage. Redemption returns HTTP `502` without recording a redemption. The same Grant returns the approved secret once after Infisical restarts, then rejects replay with HTTP `409`.
+15. Broker restart with an unused and a consumed one-shot Grant. The check compares both Grants and the verified audit chain before and after restart. The consumed Grant still rejects replay. Redeeming the unused Grant appends one Audit Event linked to the pre-restart chain head.
+16. Zero secrets at rest in raw SQLite files (`goatwarden.db`, `-wal`, `-shm`) and Broker container `debug` logs
+17. Immediate Agent revocation via `goatwarden admin agents revoke`
 
-### 2. Include a Real AI Coding Agent via Herdr
+### 2. Include real browser approval
+
+Install [agent-browser](https://agent-browser.dev/) and run `agent-browser install` to prepare Chrome. Add `--browser` to check the Approver sign-in, approval submission, and HTMX updates in a separate browser session.
+
+```sh
+./e2e/run.sh --browser
+```
+
+To watch the two tabs as they update, run Chrome with a visible window.
+
+```sh
+AGENT_BROWSER_HEADED=1 ./e2e/run.sh --browser
+```
+
+The Pending tab stays open while a new request appears. The test clicks **Approve Access Request** in a second tab. The decision panel updates in place, and the Pending tab removes that request through another HTMX swap.
+
+### 3. Include a Real AI Coding Agent via Herdr
 
 Open an idle agent pane (e.g. Codex in `/tmp`) inside Herdr, inspect its pane ID with `herdr agent list`, and pass `--herdr-pane`:
 
@@ -48,7 +65,7 @@ Open an idle agent pane (e.g. Codex in `/tmp`) inside Herdr, inspect its pane ID
 ./e2e/run.sh --herdr-pane w17:p1
 ```
 
-### 3. Keep the Stack Running for Interactive Inspection
+### 4. Keep the Stack Running for Interactive Inspection
 
 ```sh
 ./e2e/run.sh --keep

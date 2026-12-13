@@ -20,6 +20,7 @@ import uuid
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DIR = os.environ.get("E2E_TMP_DIR", os.path.join(SCRIPT_DIR, ".tmp"))
 BIN = os.environ.get("E2E_GOATWARDEN_BIN", os.path.join(TMP_DIR, "goatwarden"))
+INFISICAL_URL = os.environ.get("E2E_INFISICAL_URL", "http://127.0.0.1:18080").rstrip("/")
 BROKER_URL = os.environ.get("E2E_BROKER_URL", "http://127.0.0.1:18081").rstrip("/")
 APPROVER_TOKEN = os.environ.get("E2E_APPROVER_TOKEN", "e2e-approver-token-0123456789abcdef")
 WEBHOOK_SECRET = os.environ.get("E2E_WEBHOOK_SECRET", "e2e-webhook-hmac-secret-0123456789")
@@ -91,6 +92,189 @@ def assert_no_secret_leak(text, secret_names=None):
         for kind, variant in variants:
             if variant in text:
                 raise AssertionError(f"SECRET LEAK DETECTED ({name} / {kind}) in output")
+
+
+def request_audit_events(request_id, event_type):
+    query = urllib.parse.urlencode({"request_id": request_id, "event_type": event_type})
+    _, audit = http_json("GET", f"/v1/audit?{query}", token=APPROVER_TOKEN, expected_status=200)
+    assert_no_secret_leak(json.dumps(audit))
+    return audit["events"]
+
+
+def compose_command(*args):
+    project = os.environ["COMPOSE_PROJECT_NAME"]
+    return ["docker", "compose", "-p", project, "-f", COMPOSE_FILE, "--profile", "broker", *args]
+
+
+def wait_for_http_ready(url):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1) as response:
+                if response.status == 200:
+                    return
+        except OSError:
+            pass
+        time.sleep(0.25)
+    raise AssertionError(f"{url} did not become ready after restart")
+
+
+def verify_infisical_recovery(agent_key):
+    secret_ref = "dev/DEV_API_KEY"
+    try:
+        subprocess.run(compose_command("stop", "infisical"), check=True, timeout=20)
+        _, access_request = http_json(
+            "POST", "/v1/requests",
+            {"secret_refs": [secret_ref], "mode": "api", "action": "Verify Infisical recovery"},
+            token=agent_key, expected_status=201,
+        )
+        request_id = access_request["id"]
+        grant = access_request["grant"]
+        check(access_request["status"] == "approved" and grant["mode"] == "one_shot",
+              "Broker issued a one-shot Grant while Infisical was stopped")
+
+        redeem_path = f"/v1/requests/{request_id}/redeem"
+        status, failure = http_json("POST", redeem_path, token=agent_key)
+        assert_no_secret_leak(json.dumps(failure))
+        check(status == 502 and failure.get("error") == "provider_error" and "secrets" not in failure,
+              f"Redemption during the outage returned provider_error with no secrets (HTTP {status})")
+        check(request_audit_events(request_id, "grant.redeemed") == [],
+              "Failed redemption did not record a grant.redeemed Audit Event")
+    finally:
+        subprocess.run(compose_command("start", "infisical"), check=True, timeout=20)
+    wait_for_http_ready(f"{INFISICAL_URL}/api/status")
+
+    status, redeemed = http_json("POST", redeem_path, token=agent_key)
+    check(status == 200 and redeemed == {"secrets": {secret_ref: SECRETS["DEV_API_KEY"]}},
+          f"Retry of the same Access Request returned exactly the approved Infisical secret (HTTP {status})")
+    status, replay = http_json("POST", redeem_path, token=agent_key)
+    assert_no_secret_leak(json.dumps(replay))
+    check(status == 409 and replay.get("error") == "grant_not_redeemable",
+          f"Replay after successful redemption was rejected (HTTP {status})")
+    events = request_audit_events(request_id, "grant.redeemed")
+    check(len(events) == 1 and events[0]["request_id"] == request_id and events[0]["grant_id"] == grant["id"],
+          "Audit Trail contains exactly one redemption for the original Grant")
+
+
+def verify_broker_restart(agent_key):
+    secret_ref = "dev/DEV_API_KEY"
+    expected_redemption = {"secrets": {secret_ref: SECRETS["DEV_API_KEY"]}}
+    requests = {}
+    for state, remaining_uses in (("consumed", 0), ("approved", 1)):
+        _, created = http_json(
+            "POST", "/v1/requests",
+            {"secret_refs": [secret_ref], "mode": "api", "action": f"Verify restart with {state} Grant"},
+            token=agent_key, expected_status=201,
+        )
+        request_path = f"/v1/requests/{created['id']}"
+        if state == "consumed":
+            status, redeemed = http_json("POST", f"{request_path}/redeem", token=agent_key)
+            check(status == 200 and redeemed == expected_redemption, "Redeemed the first Grant before restarting the Broker")
+        _, request = http_json("GET", request_path, token=agent_key, expected_status=200)
+        grant = request["grant"]
+        check(request["status"] == state and grant["mode"] == "one_shot" and grant["remaining_uses"] == remaining_uses,
+              f"Recorded the {state} one-shot Grant before restart ({remaining_uses} remaining uses)")
+        requests[state] = (request_path, request)
+
+    _, chain_before = http_json("GET", "/v1/audit/verify", token=APPROVER_TOKEN, expected_status=200)
+    check(chain_before["valid"] is True and chain_before["checked_events"] == chain_before["total_events"]
+          and chain_before["total_events"] >= 20 and len(chain_before["head_hash"]) == 64,
+          "Verified the complete Audit Trail before restart")
+
+    subprocess.run(compose_command("restart", "--no-deps", "goatwarden"), check=True, timeout=25)
+    wait_for_http_ready(f"{BROKER_URL}/healthz")
+
+    _, chain_restarted = http_json("GET", "/v1/audit/verify", token=APPROVER_TOKEN, expected_status=200)
+    check(chain_restarted == chain_before, "Audit verification preserved the event count and chain head across restart")
+    for state, (request_path, before) in requests.items():
+        _, after = http_json("GET", request_path, token=agent_key, expected_status=200)
+        check(after["status"] == state and after["grant"] == before["grant"],
+              f"The {state} Grant kept its ID, lifecycle timestamps, and remaining uses across restart")
+
+    consumed_path, _ = requests["consumed"]
+    status, replay = http_json("POST", f"{consumed_path}/redeem", token=agent_key)
+    assert_no_secret_leak(json.dumps(replay))
+    check(status == 409 and replay.get("error") == "grant_not_redeemable",
+          f"The Grant consumed before restart still rejected replay (HTTP {status})")
+
+    approved_path, approved = requests["approved"]
+    status, redeemed = http_json("POST", f"{approved_path}/redeem", token=agent_key)
+    check(status == 200 and redeemed == expected_redemption, "The unspent Grant still redeemed the approved secret after restart")
+
+    _, chain_extended = http_json("GET", "/v1/audit/verify", token=APPROVER_TOKEN, expected_status=200)
+    events = request_audit_events(approved["id"], "grant.redeemed")
+    check(chain_extended["valid"] is True and chain_extended["total_events"] == chain_before["total_events"] + 1
+          and chain_extended["checked_events"] == chain_extended["total_events"] and len(events) == 1
+          and events[0]["grant_id"] == approved["grant"]["id"] and events[0]["prev_hash"] == chain_before["head_hash"]
+          and events[0]["event_hash"] == chain_extended["head_hash"],
+          "The new redemption extended the audit chain from the exact pre-restart head")
+
+
+def verify_browser_approval(agent_key):
+    session = f"goatwarden-e2e-{uuid.uuid4().hex[:12]}"
+    browser_env = dict(os.environ, AGENT_BROWSER_DEFAULT_TIMEOUT="10000")
+
+    def browser(*args, input=None):
+        result = subprocess.run(
+            ["agent-browser", "--session", session, *args],
+            env=browser_env, input=input, capture_output=True, text=True, timeout=25,
+        )
+        if result.returncode != 0:
+            error = (result.stdout + result.stderr).replace(APPROVER_TOKEN, "[REDACTED]")
+            raise AssertionError(f"agent-browser {args[0]} exited with {result.returncode}: {error.strip()}")
+
+    observe_swaps = """
+        window.goatwardenE2ESwaps = new Map();
+        document.body.addEventListener('htmx:afterSwap', ({target}) => {
+            window.goatwardenE2ESwaps.set(target.id, target);
+        });
+    """
+    queue_swapped = "window.goatwardenE2ESwaps?.get('approval-queue') === document.getElementById('approval-queue')"
+    note = "Approved by real-browser E2E"
+    try:
+        browser("tab", "new", "--label", "queue", f"{BROKER_URL}/login")
+        browser("batch", "--bail", input=json.dumps([
+            ["fill", "input[name=token]", APPROVER_TOKEN],
+            ["find", "role", "button", "click", "--name", "Sign In"],
+            ["wait", "#approval-queue"],
+        ]))
+        browser("eval", observe_swaps)
+        check(True, "Chrome signed in and opened the Pending queue")
+
+        _, request = http_json("POST", "/v1/requests", {
+            "secret_refs": ["prod/MAIN_DB_PASS"],
+            "mode": "cli",
+            "command": ["python3", "-c", "print('browser approval')"],
+            "reason": "Real browser queue and approval",
+        }, token=agent_key, expected_status=201)
+        check(request["status"] == "pending", "Created a new pending Access Request after opening the queue")
+        detail_path = f"/approvals/{request['id']}"
+        inspect_link = json.dumps(f'#approval-queue a.btn[href="{detail_path}"]')
+        browser("wait", "--fn", f"{queue_swapped} && Boolean(document.querySelector({inspect_link}))")
+        check(True, "An HTMX swap showed the new request in the open Pending queue")
+
+        browser("tab", "new", "--label", "detail", f"{BROKER_URL}{detail_path}")
+        browser("eval", observe_swaps)
+        browser("fill", "#approve-note", note)
+        browser("scrollintoview", "button.btn-approve")
+        browser("find", "role", "button", "click", "--name", "Approve Access Request")
+        browser("wait", "--fn", """
+            window.goatwardenE2ESwaps?.get('approval-decision-panel')
+                ?.querySelector('[role=status]')?.textContent.trim()
+                === 'Access Request approved and one_shot Grant issued.'
+        """)
+        check(True, "Clicking Approve updated the decision panel in the same document")
+
+        browser("tab", "queue")
+        browser("wait", "--fn", f"{queue_swapped} && !document.querySelector({inspect_link})")
+        check(True, "An HTMX swap removed the approved request from the already open Pending queue")
+
+        _, approved = http_json("GET", f"/v1/requests/{request['id']}", token=agent_key, expected_status=200)
+        check(approved["status"] == "approved" and approved["decision_note"] == note
+              and approved["grant"]["mode"] == "one_shot",
+              "The Broker recorded the browser's approval note and one-shot Grant")
+    finally:
+        browser("close")
 
 
 def wait_for_webhook(start_count=0, timeout=15, event=None, request_id=None, reason=None):
@@ -247,7 +431,7 @@ def main():
     assert_no_secret_leak(res.stdout + res.stderr)
     check(True, "Policy-denied command never leaked secrets")
 
-    print("\n=== 7. Human-in-the-Loop Approval via REAL HTMX Web UI + REAL Webhook + Long-Poll ===")
+    print("\n=== 7. Human Approval via Web UI Forms, Webhook Delivery, and CLI Wait ===")
     existing_webhooks = 0
     if os.path.exists(WEBHOOK_LOG):
         with open(WEBHOOK_LOG, "r", encoding="utf-8") as f:
@@ -614,18 +798,46 @@ def main():
 
         leases_r = mcp_rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "goatwarden_list_leases", "arguments": {}}})
         check(not leases_r["result"].get("isError") and "leases" in leases_r["result"]["structuredContent"], "MCP goatwarden_list_leases succeeded")
+
+        child_code = (
+            "import hashlib, os, sys\n"
+            "key = os.environ['DEV_API_KEY']\n"
+            "print(hashlib.sha256(key.encode()).hexdigest())\n"
+            "print(key, file=sys.stderr)\n"
+            "sys.exit(42)\n"
+        )
+        failed_r = mcp_rpc({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "goatwarden_run_command", "arguments": {
+            "secrets": ["dev/DEV_API_KEY"],
+            "command": ["python3", "-c", child_code],
+        }}})
+        assert_no_secret_leak(json.dumps(failed_r))
+        failed_result = failed_r["result"]
+        failed_sc = failed_result["structuredContent"]
+        check(failed_result.get("isError") is True and failed_sc["status"] == "completed"
+              and failed_sc["error_code"] == "command_failed" and failed_sc["exit_code"] == 42,
+              "MCP returned command_failed with the child's exit code 42")
+        check(failed_sc["stdout"] == sha256_hex(SECRETS["DEV_API_KEY"]) + "\n"
+              and failed_sc["stderr"] == "[REDACTED]\n",
+              "MCP preserved stdout and scrubbed the Infisical secret from stderr on failure")
+        failed_request_id = failed_sc["request_id"]
+        events = request_audit_events(failed_request_id, "command.completed")
+        check(len(events) == 1 and events[0]["request_id"] == failed_request_id and events[0]["exit_code"] == 42,
+              "Audit Trail contains exactly one command.completed event with exit code 42")
     finally:
         mcp_proc.stdin.close()
         mcp_proc.wait(timeout=5)
 
-    print("\n=== 14. Tamper-Evident Audit SHA-256 Hash Chain (/v1/audit/verify) ===")
-    _, verify_resp = http_json("GET", "/v1/audit/verify", token=APPROVER_TOKEN, expected_status=200)
-    check(
-        verify_resp.get("valid") is True and verify_resp.get("total_events", 0) == verify_resp.get("checked_events", -1) and verify_resp.get("total_events", 0) >= 20,
-        f"/v1/audit/verify verified {verify_resp.get('checked_events')} chained events (head={verify_resp.get('head_hash', '')[:12]}...)",
-    )
+    print("\n=== 14. One-Shot Grant Redemption After Infisical Recovery ===")
+    verify_infisical_recovery(agent_key)
 
-    print("\n=== 15. Zero Secrets at Rest in SQLite Files & Broker Logs ===")
+    if os.environ.get("E2E_BROWSER") == "1":
+        print("\n=== Real Browser Approval and HTMX Queue Updates ===")
+        verify_browser_approval(agent_key)
+
+    print("\n=== 15. Broker Restart, Grant Persistence, and Audit Hash Chain ===")
+    verify_broker_restart(agent_key)
+
+    print("\n=== 16. Zero Secrets at Rest in SQLite Files & Broker Logs ===")
     db_files = [os.path.join(DATA_DIR, fn) for fn in os.listdir(DATA_DIR) if fn.startswith("goatwarden.db")]
     check(len(db_files) >= 1, f"Found SQLite files on disk: {[os.path.basename(p) for p in db_files]}")
     for dbp in db_files:
@@ -637,20 +849,20 @@ def main():
             check(b64 not in raw_bytes, f"No base64 {name} in {os.path.basename(dbp)}")
 
     logs_proc = subprocess.run(
-        ["docker", "compose", "-f", COMPOSE_FILE, "--profile", "broker", "logs", "--no-color", "goatwarden"],
+        compose_command("logs", "--no-color", "goatwarden"),
         capture_output=True, text=True, timeout=15,
     )
     check(logs_proc.returncode == 0, "Read logs from Broker service via docker compose")
     assert_no_secret_leak(logs_proc.stdout + "\n" + logs_proc.stderr)
     check(True, "Zero secret values in Broker container debug logs")
 
-    print("\n=== 16. Agent Revocation ===")
+    print("\n=== 17. Agent Revocation ===")
     res_rev = run_cli(["admin", "agents", "revoke", agent_id], {"GOATWARDEN_APPROVER_TOKEN": APPROVER_TOKEN})
     check(res_rev.returncode == 0, f"admin agents revoke exit=0 (stderr={res_rev.stderr.strip()})")
     res_after = run_cli(["list"], {"GOATWARDEN_TOKEN": agent_key})
     check(res_after.returncode != 0, f"Revoked agent immediately rejected on goatwarden list (exit={res_after.returncode})")
 
-    print("\nALL 16 REAL E2E SUITES PASSED!")
+    print("\nALL 17 REAL E2E SUITES PASSED!")
 
 
 if __name__ == "__main__":

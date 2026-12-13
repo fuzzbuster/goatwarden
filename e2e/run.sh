@@ -14,11 +14,16 @@ export E2E_WEBHOOK_SECRET="${E2E_WEBHOOK_SECRET:-e2e-webhook-hmac-secret-0123456
 
 KEEP_STACK=0
 HERDR_PANE=""
+export E2E_BROWSER=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --keep)
       KEEP_STACK=1
+      shift
+      ;;
+    --browser)
+      E2E_BROWSER=1
       shift
       ;;
     --herdr-pane)
@@ -27,7 +32,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./e2e/run.sh [--keep] [--herdr-pane <pane-id-or-agent>]
+Usage: ./e2e/run.sh [--keep] [--browser] [--herdr-pane <pane-id-or-agent>]
 
 Spins up a real PostgreSQL + Redis + Infisical OSS + Goatwarden Broker stack
 via Docker Compose (OrbStack/Docker), bootstraps Infisical headlessly, and runs
@@ -35,6 +40,7 @@ the full real end-to-end verification suite.
 
 Options:
   --keep                  Keep containers and webhook receiver running after exit
+  --browser               Also verify browser approval and live queue updates via agent-browser
   --herdr-pane <target>   Also drive an idle AI coding agent (e.g. Codex) via Herdr
 EOF
       exit 0
@@ -52,6 +58,11 @@ for cmd in docker go python3 curl; do
     exit 1
   fi
 done
+
+if [[ "$E2E_BROWSER" -eq 1 ]] && ! command -v agent-browser >/dev/null 2>&1; then
+  echo "Missing required command for --browser: agent-browser" >&2
+  exit 1
+fi
 
 mkdir -p "${SCRIPT_DIR}/.tmp"
 TMP_DIR="$(mktemp -d "${SCRIPT_DIR}/.tmp/run.XXXXXXXX")"
@@ -129,7 +140,7 @@ done
 curl -fsS "${E2E_BROKER_URL}/healthz" >/dev/null
 
 echo "[e2e] Running real Infisical + Goatwarden Broker + CLI + Web UI + Webhook E2E suite..."
-python3 "${SCRIPT_DIR}/verify_stack.py"
+python3 -u "${SCRIPT_DIR}/verify_stack.py"
 
 if [[ -n "$HERDR_PANE" ]]; then
   echo "[e2e] Running real AI coding agent E2E via Herdr pane ${HERDR_PANE}..."
