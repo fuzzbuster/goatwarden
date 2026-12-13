@@ -342,40 +342,7 @@ func (r *repo) populateRequestListExtras(ctx context.Context, requests []*store.
 		}
 	}
 
-	matchedIDs := make([]string, 0)
-	matched := make(map[string]*store.Grant)
-	for _, ar := range requests {
-		if ar.LatestGrant == nil && ar.MatchedGrantID != nil {
-			id := *ar.MatchedGrantID
-			if _, seen := matched[id]; !seen {
-				matchedIDs = append(matchedIDs, id)
-				matched[id] = nil
-			}
-		}
-	}
-	for ids := range slices.Chunk(matchedIDs, requestListBatchSize) {
-		rows, err := r.grants.Query().Where(grant.IDIn(ids...)).WithAgent().All(ctx)
-		grants := make([]*store.Grant, 0, len(rows))
-		if err == nil {
-			for _, row := range rows {
-				grants = append(grants, toStoreGrant(row))
-			}
-			err = r.enrichGrantsRevokedAt(ctx, grants)
-		}
-		if err != nil {
-			// A malformed or unreadable matched Grant must not hide other valid
-			// matches. Single reads also preserve the existing ignored-error behavior.
-			for _, id := range ids {
-				if g, err := r.GetGrantByID(ctx, id); err == nil {
-					matched[id] = g
-				}
-			}
-			continue
-		}
-		for _, g := range grants {
-			matched[g.ID] = g
-		}
-	}
+	matched := r.loadReadableMatchedGrants(ctx, requests)
 
 	grants := make([]*store.Grant, 0, len(requests))
 	for _, ar := range requests {
@@ -399,6 +366,43 @@ func (r *repo) populateRequestListExtras(ctx context.Context, requests []*store.
 		}
 	}
 	return nil
+}
+
+func (r *repo) loadReadableMatchedGrants(ctx context.Context, requests []*store.AccessRequest) map[string]*store.Grant {
+	matchedIDs := make([]string, 0)
+	matched := make(map[string]*store.Grant)
+	for _, ar := range requests {
+		if ar.LatestGrant == nil && ar.MatchedGrantID != nil {
+			id := *ar.MatchedGrantID
+			if _, seen := matched[id]; !seen {
+				matchedIDs = append(matchedIDs, id)
+				matched[id] = nil
+			}
+		}
+	}
+	for ids := range slices.Chunk(matchedIDs, requestListBatchSize) {
+		rows, err := r.grants.Query().Where(grant.IDIn(ids...)).WithAgent().All(ctx)
+		grants := make([]*store.Grant, 0, len(rows))
+		if err == nil {
+			for _, row := range rows {
+				grants = append(grants, toStoreGrant(row))
+			}
+			err = r.enrichGrantsRevokedAt(ctx, grants)
+		}
+		if err != nil {
+			for _, id := range ids {
+				if g, err := r.GetGrantByID(ctx, id); err == nil {
+					matched[id] = g
+				}
+			}
+			continue
+		}
+		for _, g := range grants {
+			matched[g.ID] = g
+		}
+	}
+
+	return matched
 }
 
 func (r *repo) ListDuePendingRequestIDs(ctx context.Context, now time.Time) ([]string, error) {

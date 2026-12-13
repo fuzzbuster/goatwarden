@@ -36,7 +36,6 @@ type EvalInput struct {
 	RiskLevel  string
 }
 
-// Evaluator evaluates Access Requests and Secret Reference discovery against configured Policy Rules.
 type Evaluator interface {
 	EvaluateDetail(input EvalInput) EvalResult
 	EvaluateDiscovery(agent AgentContext, secretRef string) Decision

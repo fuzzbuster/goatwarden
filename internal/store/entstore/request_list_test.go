@@ -27,8 +27,6 @@ type requestListSQLCounts struct {
 	queries, execs, errors, extras, matched, revoked, maxSupplementArgs int
 }
 
-// Both ent and the handwritten SQL use this wrapper, so the counts include
-// eager loading as well as the supplemental queries that this refactor changes.
 type requestListSQLCounter struct {
 	*sql.DB
 	counts    requestListSQLCounts
@@ -151,10 +149,14 @@ func requestListInsert(tb testing.TB, exec sqlExecer, ag *store.Agent, id string
 
 func requestListGrant(tb testing.TB, exec sqlExecer, ag *store.Agent, id, requestID string, createdAt time.Time, revokedAt *time.Time) *store.Grant {
 	tb.Helper()
+	var storedRevocation any
+	if revokedAt != nil {
+		storedRevocation = revokedAt.UTC()
+	}
 	requestListExec(tb, exec, `INSERT INTO grants
 		(id, request_id, agent_id, mode, scope_secret_refs, scope_command_pattern, max_uses, remaining_uses, expires_at, consumed_at, created_at, revoked_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, requestID, ag.ID, "lease", `["prod/KEY","prod/OTHER"]`, "cmd:echo", 10, 7,
-		requestListNow.Add(time.Hour), requestListNow.Add(-time.Minute), createdAt, revokedAt)
+		requestListNow.Add(time.Hour), requestListNow.Add(-time.Minute), createdAt, storedRevocation)
 	pattern := "cmd:echo"
 	consumedAt := requestListNow.Add(-time.Minute)
 	g := &store.Grant{ID: id, RequestID: requestID, AgentID: ag.ID, Mode: store.GrantModeLease, ScopeSecretRefs: []string{"prod/KEY", "prod/OTHER"},
@@ -200,10 +202,9 @@ func TestListAccessRequestsBehaviorPin(t *testing.T) {
 	action, reason, approver, note := "read", "", "alice", "approved after review"
 	want[2].Mode, want[2].Command, want[2].Action, want[2].Reason = store.AccessRequestModeAPI, nil, &action, &reason
 	want[5].ApproverID, want[5].DecisionNote, want[5].DecidedAt = &approver, &note, &requestListNow
-	requestListExec(t, st.sqlDB, `UPDATE access_requests SET completed_at = ? WHERE id = ?`, completedAt, want[4].ID)
+	requestListExec(t, st.sqlDB, `UPDATE access_requests SET completed_at = ? WHERE id = ?`, completedUTC, want[4].ID)
 	requestListExec(t, st.sqlDB, `UPDATE access_requests SET mode = 'api', command = '[]', action = ?, reason = ? WHERE id = ?`, action, reason, want[2].ID)
 	requestListExec(t, st.sqlDB, `UPDATE access_requests SET approver_id = ?, decision_note = ?, decided_at = ? WHERE id = ?`, approver, note, requestListNow, want[5].ID)
-	// Newest creation wins, then descending ID breaks a tie among the other rows.
 	want[0].CreatedAt = requestListNow.Add(time.Second)
 	requestListExec(t, st.sqlDB, `UPDATE access_requests SET created_at = ? WHERE id = ?`, want[0].CreatedAt, want[0].ID)
 	slices.SortFunc(want, func(a, b *store.AccessRequest) int {
