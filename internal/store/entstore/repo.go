@@ -239,6 +239,23 @@ func (r *repo) populateRequestExtras(ctx context.Context, ar *store.AccessReques
 		}
 		return err
 	}
+	applyRequestExtras(ar, completedRaw, matchedGrant, riskLevel, riskReasons)
+	if matchedGrant.Valid && matchedGrant.String != "" {
+		if ar.LatestGrant == nil {
+			if g, err := r.GetGrantByID(ctx, matchedGrant.String); err == nil {
+				ar.LatestGrant = g
+			}
+		}
+	}
+	if ar.LatestGrant != nil {
+		if err := r.enrichGrantsRevokedAt(ctx, []*store.Grant{ar.LatestGrant}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func applyRequestExtras(ar *store.AccessRequest, completedRaw sql.NullTime, matchedGrant, riskLevel, riskReasons sql.NullString) {
 	if completedRaw.Valid {
 		ts := completedRaw.Time.UTC()
 		ar.CompletedAt = &ts
@@ -257,18 +274,7 @@ func (r *repo) populateRequestExtras(ctx context.Context, ar *store.AccessReques
 	if matchedGrant.Valid && matchedGrant.String != "" {
 		mg := matchedGrant.String
 		ar.MatchedGrantID = &mg
-		if ar.LatestGrant == nil {
-			if g, err := r.GetGrantByID(ctx, mg); err == nil {
-				ar.LatestGrant = g
-			}
-		}
 	}
-	if ar.LatestGrant != nil {
-		if err := r.enrichGrantsRevokedAt(ctx, []*store.Grant{ar.LatestGrant}); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (r *repo) ListAccessRequests(ctx context.Context, status *store.AccessRequestStatus) ([]*store.AccessRequest, error) {
@@ -288,13 +294,111 @@ func (r *repo) ListAccessRequests(ctx context.Context, status *store.AccessReque
 	}
 	out := make([]*store.AccessRequest, 0, len(rows))
 	for _, row := range rows {
-		ar := toStoreAccessRequest(row)
-		if err := r.populateRequestExtras(ctx, ar); err != nil {
-			return nil, err
-		}
-		out = append(out, ar)
+		out = append(out, toStoreAccessRequest(row))
+	}
+	if err := r.populateRequestListExtras(ctx, out); err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+// Stay below SQLite's variable limit even on databases with the older 999 limit.
+const requestListBatchSize = 500
+
+func (r *repo) populateRequestListExtras(ctx context.Context, requests []*store.AccessRequest) error {
+	loaded := make(map[string]bool, len(requests))
+	for batch := range slices.Chunk(requests, requestListBatchSize) {
+		args := make([]any, len(batch))
+		byID := make(map[string]*store.AccessRequest, len(batch))
+		for i, ar := range batch {
+			args[i] = ar.ID
+			byID[ar.ID] = ar
+		}
+		query := `SELECT id, completed_at, matched_grant_id, risk_level, risk_reasons FROM access_requests WHERE id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",") + `)`
+		rows, err := r.sqlExec.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var (
+				id           string
+				completedRaw sql.NullTime
+				matchedGrant sql.NullString
+				riskLevel    sql.NullString
+				riskReasons  sql.NullString
+			)
+			if err := rows.Scan(&id, &completedRaw, &matchedGrant, &riskLevel, &riskReasons); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			ar := byID[id]
+			loaded[id] = true
+			applyRequestExtras(ar, completedRaw, matchedGrant, riskLevel, riskReasons)
+		}
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return err
+		}
+	}
+
+	matchedIDs := make([]string, 0)
+	matched := make(map[string]*store.Grant)
+	for _, ar := range requests {
+		if ar.LatestGrant == nil && ar.MatchedGrantID != nil {
+			id := *ar.MatchedGrantID
+			if _, seen := matched[id]; !seen {
+				matchedIDs = append(matchedIDs, id)
+				matched[id] = nil
+			}
+		}
+	}
+	for ids := range slices.Chunk(matchedIDs, requestListBatchSize) {
+		rows, err := r.grants.Query().Where(grant.IDIn(ids...)).WithAgent().All(ctx)
+		grants := make([]*store.Grant, 0, len(rows))
+		if err == nil {
+			for _, row := range rows {
+				grants = append(grants, toStoreGrant(row))
+			}
+			err = r.enrichGrantsRevokedAt(ctx, grants)
+		}
+		if err != nil {
+			// A malformed or unreadable matched Grant must not hide other valid
+			// matches. Single reads also preserve the existing ignored-error behavior.
+			for _, id := range ids {
+				if g, err := r.GetGrantByID(ctx, id); err == nil {
+					matched[id] = g
+				}
+			}
+			continue
+		}
+		for _, g := range grants {
+			matched[g.ID] = g
+		}
+	}
+
+	grants := make([]*store.Grant, 0, len(requests))
+	for _, ar := range requests {
+		if !loaded[ar.ID] {
+			continue
+		}
+		if ar.LatestGrant == nil && ar.MatchedGrantID != nil {
+			if g := matched[*ar.MatchedGrantID]; g != nil {
+				matchedGrant := *g
+				matchedGrant.ScopeSecretRefs = slices.Clone(g.ScopeSecretRefs)
+				ar.LatestGrant = &matchedGrant
+			}
+		}
+		if ar.LatestGrant != nil {
+			grants = append(grants, ar.LatestGrant)
+		}
+	}
+	for batch := range slices.Chunk(grants, requestListBatchSize) {
+		if err := r.enrichGrantsRevokedAt(ctx, batch); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *repo) ListDuePendingRequestIDs(ctx context.Context, now time.Time) ([]string, error) {
