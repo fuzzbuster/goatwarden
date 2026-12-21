@@ -66,20 +66,20 @@ def main():
         open_page("/login")
         browser("fill", "#token", connection["token"])
         click_button("Sign In")
-        browser("wait", "--url", "**/approvals")
+        browser("wait", "--fn", "location.pathname === '/approvals'")
         snapshot()
         check("Array.from(document.querySelectorAll('nav a')).some(a => a.textContent === 'Secrets')", "Secrets navigation available to local-provider Approver")
         browser("find", "role", "link", "click", "--name", "Secrets", "--exact")
-        browser("wait", "--url", "**/secrets")
+        browser("wait", "--fn", "location.pathname === '/secrets'")
         snapshot()
         browser("find", "role", "link", "click", "--name", "New Secret", "--exact")
-        browser("wait", "--url", "**/secrets/new")
+        browser("wait", "--fn", "location.pathname === '/secrets/new'")
         snapshot()
         browser("select", "#new-secret-namespace", "dev")
         browser("fill", "#new-secret-key", "BROWSER_PASSWORD")
         browser("fill", "#secret-value", value)
         click_button("Create Secret")
-        browser("wait", "--url", "**/secrets/edit?**")
+        browser("wait", "--fn", "location.pathname === '/secrets/edit'")
         snapshot()
         check("document.querySelector('#secret-value').value === ''", "edit form never preloads stored secret")
         check("!document.body.textContent.includes(" + json.dumps(value) + ")", "metadata page hides stored secret")
@@ -108,7 +108,7 @@ def main():
         open_page("/secrets")
         browser("fill", "#secret-query", "BROWSER_PASSWORD")
         click_button("Search")
-        browser("wait", "--url", "**q=BROWSER_PASSWORD**")
+        browser("wait", "--fn", "new URLSearchParams(location.search).get('q') === 'BROWSER_PASSWORD'")
         snapshot()
         check("document.querySelector('#secret-results').textContent.includes('BROWSER_PASSWORD')", "HTMX search finds requested reference")
 
@@ -138,7 +138,7 @@ def main():
         open_page("/secrets/delete?ref=" + urllib.parse.quote(ref, safe=""))
         browser("check", "input[name=confirm]")
         click_button("Delete Secret")
-        browser("wait", "--url", "**/secrets")
+        browser("wait", "--fn", "location.pathname === '/secrets'")
         snapshot()
         check("!document.querySelector('#secret-results').textContent.includes('BROWSER_PASSWORD')", "confirmed deletion removes entry from list")
         open_page("/audit")
@@ -160,6 +160,13 @@ def main():
         receipt = {"status": "passed", "checks": checks, "session": session}
         (directory / "browser-acceptance.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps({"status": "passed", "checks": len(checks), "artifacts": str(directory)}))
+    except Exception as error:
+        (directory / "browser-failure.json").write_text(json.dumps({
+            "status": "failed", "error_type": type(error).__name__,
+            "stage": str(error) if isinstance(error, AssertionError) else "unexpected browser exception",
+            "passed_checks": checks,
+        }, indent=2) + "\n")
+        raise
     finally:
         subprocess.run(["agent-browser", "--session", session, "close"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40)
 
