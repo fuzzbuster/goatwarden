@@ -214,7 +214,7 @@ func validateLeaseCommandScope(pattern string) error {
 	}
 }
 
-func leaseCoversRequest(g *store.Grant, reqSecretRefs []string, mode string, command []string, action string) bool {
+func leaseCoversRequest(g *store.Grant, origin *store.AccessRequest, reqSecretRefs []string, mode string, command []string, action string) bool {
 	if g == nil || g.Mode != store.GrantModeLease || g.RevokedAt != nil || g.RemainingUses <= 0 {
 		return false
 	}
@@ -235,8 +235,15 @@ func leaseCoversRequest(g *store.Grant, reqSecretRefs []string, mode string, com
 		wantExec := strings.TrimSpace(strings.TrimPrefix(pattern, "cmd:"))
 		return mode == string(store.AccessRequestModeCLI) && len(command) > 0 && strings.TrimSpace(command[0]) == wantExec
 	case strings.HasPrefix(pattern, "exact:"):
-		wantCmd := strings.TrimSpace(strings.TrimPrefix(pattern, "exact:"))
-		return mode == string(store.AccessRequestModeCLI) && strings.Join(command, " ") == wantCmd
+		if mode != string(store.AccessRequestModeCLI) {
+			return false
+		}
+		// An exact scope derived from an interpreter must match the original argv.
+		// The stored display string also exists on older Grants and can be ambiguous.
+		if origin != nil && pattern == strings.TrimSpace(deriveDefaultLeaseCommandScope(string(origin.Mode), origin.Command, derefString(origin.Action))) {
+			return slices.Equal(origin.Command, command)
+		}
+		return strings.Join(command, " ") == strings.TrimSpace(strings.TrimPrefix(pattern, "exact:"))
 	case strings.HasPrefix(pattern, "api:"):
 		wantAct := strings.TrimSpace(strings.TrimPrefix(pattern, "api:"))
 		return mode == string(store.AccessRequestModeAPI) && strings.TrimSpace(action) == wantAct

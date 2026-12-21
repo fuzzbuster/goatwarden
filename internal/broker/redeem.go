@@ -81,6 +81,19 @@ func (s *Service) redeemRequest(ctx context.Context, ag *store.Agent, reqID, cli
 		}
 	}
 
+	// Recheck exact scopes on reuse, including Access Requests approved before
+	// interpreter scopes were bound to their original argument lists.
+	if ar.MatchedGrantID != nil && g.Mode == store.GrantModeLease &&
+		strings.HasPrefix(strings.TrimSpace(derefString(g.ScopeCommandPattern)), "exact:") {
+		origin, err := s.store.GetAccessRequest(ctx, g.RequestID)
+		if err != nil {
+			return nil, fmt.Errorf("load Lease source Access Request: %w", err)
+		}
+		if !leaseCoversRequest(g, origin, ar.SecretRefs, string(ar.Mode), ar.Command, derefString(ar.Action)) {
+			return nil, fmt.Errorf("%w: lease does not cover the command", ErrGrantNotRedeemable)
+		}
+	}
+
 	// Fetch without holding a database transaction or persistently reserving a
 	// use. A failed fetch or Broker restart here leaves the Grant untouched.
 	// Always fetch strictly ar.SecretRefs (least privilege even under a wider Lease).
