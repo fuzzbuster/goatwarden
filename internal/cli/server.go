@@ -105,6 +105,7 @@ func runServer(parentCtx context.Context, cfg *config.Config) (runErr error) {
 		return err
 	case <-ctx.Done():
 		logger.Info("shutting down goatwarden broker")
+		srv.StopWaits()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return httpServer.Shutdown(shutdownCtx)

@@ -28,11 +28,11 @@ func TestParseEnvQuotingCommentsAndNoExpansion(t *testing.T) {
 }
 
 func TestParseJSONPreservesVersionsAndValues(t *testing.T) {
-	entries, err := secretinput.Parse([]byte(`{"entries":[{"secret_ref":"prod/A","kind":"secret","value":"  a\n"},{"secret_ref":"prod/B","kind":"totp","value":"BASE32","expected_version":0},{"secret_ref":"prod/C","kind":"secret","value":"c","expected_version":7}]}`), "json", "")
+	entries, err := secretinput.Parse([]byte(`{"Entries":[{"Secret_Ref":"prod/A","kind":"secret","VaLuE":"  密钥🔐\t\n"},{"secret_ref":"prod/B","kind":"totp","value":"BASE32","expected_version":0},{"secret_ref":"prod/C","kind":"secret","value":"c","expected_version":7}]}`), "json", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 3 || entries[0].Value != "  a\n" || entries[0].ExpectedVersion != nil || entries[1].ExpectedVersion == nil || *entries[1].ExpectedVersion != 0 || entries[2].ExpectedVersion == nil || *entries[2].ExpectedVersion != 7 {
+	if len(entries) != 3 || entries[0].Value != "  密钥🔐\t\n" || entries[0].ExpectedVersion != nil || entries[1].ExpectedVersion == nil || *entries[1].ExpectedVersion != 0 || entries[2].ExpectedVersion == nil || *entries[2].ExpectedVersion != 7 {
 		t.Fatal("values or expected versions were changed")
 	}
 }
@@ -43,6 +43,9 @@ func TestParseRejectsMalformedInputsWithoutEchoingSecrets(t *testing.T) {
 		{"malformed JSON", "json", "", `{"entries":["` + secret + `"`},
 		{"unknown field", "json", "", `{"entries":[],"` + secret + `":true}`},
 		{"duplicate field", "json", "", `{"entries":[],"entries":["` + secret + `"]}`},
+		{"case-colliding envelope fields", "json", "", `{"entries":[],"Entries":[{"secret_ref":"prod/A","kind":"secret","value":"` + secret + `"}]}`},
+		{"case-colliding entry fields", "json", "", `{"entries":[{"secret_ref":"prod/A","kind":"secret","value":"` + secret + `","Val\u0075e":"other"}]}`},
+		{"Unicode-folded entry fields", "json", "", `{"entries":[{"secret_ref":"prod/A","kind":"secret","value":"` + secret + `","expected_version":1,"expected_ver\u017fion":0}]}`},
 		{"duplicate refs", "json", "", `{"entries":[{"secret_ref":"prod/A","kind":"secret","value":"` + secret + `"},{"secret_ref":"prod/A","kind":"secret","value":"b"}]}`},
 		{"empty value", "json", "", `{"entries":[{"secret_ref":"prod/A","kind":"secret","value":""}]}`},
 		{"empty batch", "json", "", `{"entries":[]}`},

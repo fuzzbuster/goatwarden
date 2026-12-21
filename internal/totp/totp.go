@@ -23,6 +23,8 @@ const (
 	defaultDigits = 6
 )
 
+var lastRFC3339Second = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC).Unix()
+
 // Params holds a parsed authenticator key and its TOTP configuration. Call Clear
 // after its last use. Copies of Params share the decoded key bytes.
 type Params struct {
@@ -96,26 +98,29 @@ func (p *Params) Clear() {
 }
 
 // ValidUntil returns the exclusive end of the code's period. It returns zero
-// for empty parameters, times before the Unix epoch, or an overflowing boundary.
+// for empty parameters, times before the Unix epoch, or an expiry outside RFC 3339.
 func (p Params) ValidUntil(now time.Time) time.Time {
 	seconds := now.Unix()
 	if len(p.secret) == 0 || p.period <= 0 || seconds < 0 {
 		return time.Time{}
 	}
-	until := seconds + p.period - seconds%p.period
-	if until <= seconds {
+	remaining := p.period - seconds%p.period
+	if remaining > lastRFC3339Second-seconds {
 		return time.Time{}
 	}
-	return time.Unix(until, 0).UTC()
+	return time.Unix(seconds+remaining, 0).UTC()
 }
 
-// Validate checks an authenticator key without retaining its decoded bytes.
-func Validate(raw string) error {
+// Validate checks an authenticator key and its current expiry without retaining the key.
+func Validate(raw string, now time.Time) error {
 	p, err := Parse(raw)
 	if err != nil {
 		return err
 	}
-	p.Clear()
+	defer p.Clear()
+	if p.ValidUntil(now).IsZero() {
+		return errors.New("totp expiry is outside the supported time range")
+	}
 	return nil
 }
 

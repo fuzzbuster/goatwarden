@@ -1,13 +1,16 @@
 package cli_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -317,6 +320,82 @@ provider:
 		if resp.StatusCode != tc.status {
 			t.Fatalf("GET %s status=%d, want %d", tc.path, resp.StatusCode, tc.status)
 		}
+	}
+}
+
+func TestServerShutdownClosesApprovalStream(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	const token = "test-shutdown-approver-token"
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "broker.yaml")
+	cfg := fmt.Sprintf("server: {listen_addr: %q}\ndatabase: {path: %q}\napprovers: [{id: alice, token: %q}]\n",
+		addr, filepath.Join(dir, "broker.db"), token)
+	if err := os.WriteFile(configPath, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	serverDone := make(chan struct{})
+	var serverErr error
+	go func() {
+		_, _, serverErr = runCLI(ctx, "server", "--config", configPath)
+		close(serverDone)
+	}()
+	defer func() {
+		cancel()
+		<-serverDone
+	}()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/v1/approvals/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	client := &http.Client{Timeout: 15 * time.Second}
+	startupDeadline := time.NewTimer(5 * time.Second)
+	defer startupDeadline.Stop()
+	retry := time.NewTicker(20 * time.Millisecond)
+	defer retry.Stop()
+
+	var resp *http.Response
+	for {
+		resp, err = client.Do(req)
+		if err == nil {
+			break
+		}
+		select {
+		case <-serverDone:
+			t.Fatalf("Broker exited before serving SSE: %v", serverErr)
+		case <-startupDeadline.C:
+			t.Fatalf("Broker did not start serving SSE: %v", err)
+		case <-retry.C:
+		}
+	}
+	defer resp.Body.Close()
+	stream := bufio.NewReader(resp.Body)
+	if line, err := stream.ReadString('\n'); resp.StatusCode != http.StatusOK || err != nil || line != "event: connected\n" {
+		t.Fatalf("approval SSE returned HTTP %d, first line %q, error %v", resp.StatusCode, line, err)
+	}
+
+	cancel()
+	select {
+	case <-serverDone:
+		if serverErr != nil {
+			t.Fatalf("Broker shutdown with active SSE: %v", serverErr)
+		}
+	case <-time.After(12 * time.Second):
+		t.Fatal("Broker did not shut down with active SSE")
+	}
+	if _, err := io.Copy(io.Discard, stream); err != nil {
+		t.Fatalf("approval SSE did not end cleanly: %v", err)
 	}
 }
 

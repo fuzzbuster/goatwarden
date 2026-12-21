@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -25,6 +26,8 @@ type Server struct {
 	svc          *broker.Service
 	logger       *slog.Logger
 	sseKeepalive time.Duration
+	waitContext  context.Context
+	cancelWaits  context.CancelFunc
 	sessionAuth  ApproverSessionAuthenticator
 	cleanupMu    sync.Mutex
 	cleanup      func() error
@@ -61,11 +64,14 @@ func New(svc *broker.Service, opts Options) (*Server, error) {
 		keepalive = defaultSSEKeepalive
 	}
 
+	waitContext, cancelWaits := context.WithCancel(context.Background())
 	s := &Server{
 		echo:         e,
 		svc:          svc,
 		logger:       logger,
 		sseKeepalive: keepalive,
+		waitContext:  waitContext,
+		cancelWaits:  cancelWaits,
 	}
 	s.echo.Pre(noStoreSecrets)
 	s.registerRoutes()
@@ -92,7 +98,7 @@ func (s *Server) registerRoutes() {
 
 	approvals := s.echo.Group("/v1/approvals", s.requireApprover)
 	approvals.GET("", s.handleListApprovals)
-	approvals.GET("/events", s.handleApprovalEventsSSE)
+	approvals.GET("/events", s.handleApprovalEventsSSE, s.SSELifecycle)
 	approvals.GET("/:id", s.handleGetApproval)
 	approvals.POST("/:id/approve", s.handleApproveRequest)
 	approvals.POST("/:id/deny", s.handleDenyRequest)
@@ -110,9 +116,34 @@ func (s *Server) registerRoutes() {
 	agentAPI.GET("/agent/leases", s.handleListAgentLeases)
 	agentAPI.POST("/requests", s.handleCreateRequest)
 	agentAPI.GET("/requests/:id", s.handleGetRequest)
-	agentAPI.GET("/requests/:id/events", s.handleRequestEventsSSE)
+	agentAPI.GET("/requests/:id/events", s.handleRequestEventsSSE, s.SSELifecycle)
 	agentAPI.POST("/requests/:id/redeem", s.handleRedeemRequest)
 	agentAPI.POST("/requests/:id/complete", s.handleCompleteRequest)
+}
+
+func (s *Server) withWaitContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(s.waitContext, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// SSELifecycle cancels a stream on disconnect or server shutdown.
+func (s *Server) SSELifecycle(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		req := c.Request()
+		ctx, cancel := s.withWaitContext(req.Context())
+		defer cancel()
+		c.SetRequest(req.WithContext(ctx))
+		return next(c)
+	}
+}
+
+// StopWaits cancels the server's SSE streams and long polls for HTTP shutdown.
+func (s *Server) StopWaits() {
+	s.cancelWaits()
 }
 
 // Handler returns the HTTP handler for serving or testing.

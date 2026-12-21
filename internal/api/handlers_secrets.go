@@ -2,7 +2,6 @@ package api
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"io"
 	"mime"
@@ -15,6 +14,7 @@ import (
 	"github.com/goatwarden/goatwarden/internal/broker"
 	"github.com/goatwarden/goatwarden/internal/provider"
 	"github.com/goatwarden/goatwarden/internal/provider/local"
+	"github.com/goatwarden/goatwarden/internal/secretinput"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/labstack/echo/v4"
 )
@@ -127,55 +127,7 @@ func decodeLocalJSON(c echo.Context, dst any) error {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return local.ErrInvalidInput
 	}
-	if err := uniqueLocalJSONKeys(json.NewDecoder(bytes.NewReader(raw)), 0); err != nil {
-		return local.ErrInvalidInput
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(dst); err != nil {
-		return local.ErrInvalidInput
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return local.ErrInvalidInput
-	}
-	return nil
-}
-
-func uniqueLocalJSONKeys(decoder *json.Decoder, depth int) error {
-	if depth > 16 {
-		return local.ErrInvalidInput
-	}
-	token, err := decoder.Token()
-	if err != nil {
-		return err
-	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return nil
-	}
-	keys := make(map[string]struct{})
-	for decoder.More() {
-		if delim == '{' {
-			token, err := decoder.Token()
-			if err != nil {
-				return err
-			}
-			key, ok := token.(string)
-			if !ok {
-				return local.ErrInvalidInput
-			}
-			key = strings.ToLower(key)
-			if _, exists := keys[key]; exists {
-				return local.ErrInvalidInput
-			}
-			keys[key] = struct{}{}
-		}
-		if err := uniqueLocalJSONKeys(decoder, depth+1); err != nil {
-			return err
-		}
-	}
-	_, err = decoder.Token()
-	return err
+	return secretinput.DecodeJSON(raw, dst)
 }
 
 func (s *Server) decodeLocalRequest(c echo.Context, dst any) (bool, error) {
@@ -296,6 +248,8 @@ func (s *Server) writeLocalError(c echo.Context, err error) error {
 		return writeError(c, http.StatusForbidden, "forbidden", "local secret access denied")
 	case errors.Is(err, local.ErrLocked):
 		return writeError(c, http.StatusLocked, "locked", "local secret provider is locked")
+	case errors.Is(err, local.ErrTOTPExpiry):
+		return writeError(c, http.StatusServiceUnavailable, "provider_unavailable", "TOTP expiry is out of range. Replace or delete this entry.")
 	case errors.Is(err, local.ErrCorrupt), errors.Is(err, local.ErrStorage):
 		return writeError(c, http.StatusServiceUnavailable, "provider_unavailable", "local secret provider unavailable")
 	case errors.Is(err, broker.ErrProviderFailed):

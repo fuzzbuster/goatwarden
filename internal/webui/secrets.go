@@ -292,6 +292,8 @@ func secretError(err error) (int, string) {
 		return http.StatusNotFound, "The secret was not found. Refresh the list."
 	case errors.Is(err, local.ErrAuditUnavailable):
 		return http.StatusServiceUnavailable, "Audit delivery is unavailable. The operation may have committed. Refresh metadata before retrying."
+	case errors.Is(err, local.ErrTOTPExpiry):
+		return http.StatusServiceUnavailable, "TOTP expiry is out of range. Replace or delete this entry."
 	case errors.Is(err, local.ErrStorage), errors.Is(err, local.ErrLocked), errors.Is(err, local.ErrCorrupt):
 		return http.StatusServiceUnavailable, "Local secret storage is unavailable. Try again when the provider is ready."
 	case errors.Is(err, broker.ErrUnauthorized):

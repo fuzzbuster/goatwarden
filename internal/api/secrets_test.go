@@ -340,6 +340,7 @@ func TestAdminLocalSecretsStrictInputAndRejectionAudit(t *testing.T) {
 		{http.MethodPut, "/v1/admin/secrets/item", `{"secret_ref":"prod/KEY","kind":"secret","value":"` + sensitive + `","expected_version":1,"expected_version":0}`, http.StatusBadRequest},
 		{http.MethodPut, "/v1/admin/secrets/item", `{"secret_ref":"prod/KEY","kind":"secret","value":"` + sensitive + `","expected_version":1,"EXPECTED_VERSION":0}`, http.StatusBadRequest},
 		{http.MethodPost, "/v1/admin/secrets/import", `{"entries":[{"secret_ref":"prod/KEY","kind":"secret","value":"` + sensitive + `","value":"other"}]}`, http.StatusBadRequest},
+		{http.MethodPost, "/v1/admin/secrets/import", `{"entries":[{"secret_ref":"prod/KEY","kind":"secret","value":"` + sensitive + `","expected_version":1,"expected_ver\u017fion":0}]}`, http.StatusBadRequest},
 		{http.MethodPut, "/v1/admin/secrets/item", `null`, http.StatusBadRequest},
 		{http.MethodPut, "/v1/admin/secrets/item", `[]`, http.StatusBadRequest},
 		{http.MethodPut, "/v1/admin/secrets/item", `{"value":"` + sensitive, http.StatusBadRequest},
@@ -382,6 +383,49 @@ func TestAdminLocalSecretsStrictInputAndRejectionAudit(t *testing.T) {
 	}
 	if !bytes.Contains(raw, []byte("secret.access_rejected")) || !domainRejection {
 		t.Fatal("missing boundary and domain rejection audits")
+	}
+}
+
+func TestAdminLocalSecretsRejectInvalidUTF8WithoutWrites(t *testing.T) {
+	h := newLocalAPIHarness(t)
+	const authorization = "Bearer " + testApproverToken
+	const itemPath = "/v1/admin/secrets/item"
+	const importPath = "/v1/admin/secrets/import"
+	const sensitive = "DO_NOT_REFLECT_MALFORMED_VALUE"
+	const invalidValue = sensitive + "\xff"
+	const validValue = "  密钥🔐\t\n"
+
+	resp, body := h.doLocalRaw(http.MethodPut, itemPath, authorization, `{"Secret_Ref":"prod/KEY","kind":"secret","VaLuE":"  密钥🔐\t\n","expected_version":0}`, nil)
+	assertSecretsResponse(t, resp, body, http.StatusOK)
+
+	cases := []struct {
+		name, method, path, payload string
+	}{
+		{"create", http.MethodPut, itemPath, `{"secret_ref":"prod/NEW","kind":"secret","value":"` + invalidValue + `","expected_version":0}`},
+		{"update", http.MethodPut, itemPath, `{"secret_ref":"prod/KEY","kind":"secret","value":"` + invalidValue + `","expected_version":1}`},
+		{"import", http.MethodPost, importPath, `{"entries":[{"secret_ref":"prod/FIRST","kind":"secret","value":"first"},{"secret_ref":"prod/SECOND","kind":"secret","value":"` + invalidValue + `"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, body := h.doLocalRaw(tc.method, tc.path, authorization, tc.payload, nil)
+			assertSecretsResponse(t, resp, body, http.StatusBadRequest, sensitive)
+		})
+	}
+
+	resp, body = h.doJSON(http.MethodPost, "/v1/admin/secrets/reveal", testApproverToken, map[string]string{"secret_ref": "prod/KEY", "purpose": "view"})
+	assertSecretsResponse(t, resp, body, http.StatusOK)
+	revealed := decodeLocalResponse[local.RevealResult](t, body)
+	if revealed.Value != validValue || revealed.Version != 1 {
+		t.Error("stored value or version changed")
+	}
+
+	resp, body = h.doJSON(http.MethodGet, "/v1/admin/secrets", testApproverToken, nil)
+	assertSecretsResponse(t, resp, body, http.StatusOK, sensitive)
+	listed := decodeLocalResponse[struct {
+		Secrets []local.Metadata `json:"secrets"`
+	}](t, body)
+	if len(listed.Secrets) != 1 || listed.Secrets[0].SecretRef != "prod/KEY" {
+		t.Fatal("invalid UTF-8 requests created entries")
 	}
 }
 

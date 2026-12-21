@@ -588,6 +588,35 @@ func TestTOTPRFC6238AndExactVersionedFetch(t *testing.T) {
 	}
 }
 
+func TestRejectTOTPWithoutRepresentableExpiry(t *testing.T) {
+	p, _, _ := fixture(t)
+	entry := local.Entry{
+		SecretRef:       "dev/TOTP",
+		Kind:            local.KindTOTP,
+		Value:           "JBSWY3DPEHPK3PXP?period=300000000000",
+		ExpectedVersion: version(0),
+	}
+	if _, err := p.Set(ctx, actor, entry); !errors.Is(err, local.ErrInvalidInput) {
+		t.Errorf("Set error = %v, want invalid input", err)
+	}
+	if _, err := p.Get(ctx, actor, entry.SecretRef); !errors.Is(err, provider.ErrSecretNotFound) {
+		t.Errorf("Set persisted the rejected entry: Get error = %v, want not found", err)
+	}
+
+	entry.SecretRef = "dev/IMPORT_TOTP"
+	entries := []local.Entry{secret("dev/ORDINARY", "synthetic value", 0), entry}
+	for _, preview := range []bool{true, false} {
+		if _, err := p.Import(ctx, actor, entries, preview); !errors.Is(err, local.ErrInvalidInput) {
+			t.Errorf("Import with dry_run=%v: error = %v, want invalid input", preview, err)
+		}
+	}
+	for _, input := range entries {
+		if _, err := p.Get(ctx, actor, input.SecretRef); !errors.Is(err, provider.ErrSecretNotFound) {
+			t.Errorf("%s was persisted: Get error = %v, want not found", input.SecretRef, err)
+		}
+	}
+}
+
 func TestConcurrentCASAndRealAuditChain(t *testing.T) {
 	p, opts, _ := fixture(t)
 	mustSet(t, p, secret("prod/A", "initial", 0))

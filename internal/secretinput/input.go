@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/goatwarden/goatwarden/internal/provider"
@@ -14,6 +15,8 @@ import (
 )
 
 const MaxBytes = 1 << 20
+
+var errInvalidUTF8 = errors.New("secret input must be UTF-8")
 
 // Read bounds secret input and never includes reader errors or input in errors.
 func Read(r io.Reader) ([]byte, error) {
@@ -35,26 +38,18 @@ func Parse(data []byte, format, namespace string) ([]local.Entry, error) {
 	if len(data) > MaxBytes {
 		return nil, errors.New("secret input exceeds 1 MiB")
 	}
-	if !utf8.Valid(data) {
-		return nil, errors.New("secret input must be UTF-8")
+	if format != "json" && !utf8.Valid(data) {
+		return nil, errInvalidUTF8
 	}
 	var entries []local.Entry
 	var err error
 	switch format {
 	case "json":
-		if err := jsonObjectKeys(json.NewDecoder(bytes.NewReader(data)), 0); err != nil {
-			return nil, errors.New("invalid JSON secret import or duplicate object key")
-		}
 		var payload struct {
 			Entries []local.Entry `json:"entries"`
 		}
-		dec := json.NewDecoder(bytes.NewReader(data))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&payload); err != nil {
-			return nil, errors.New("invalid JSON secret import")
-		}
-		if err := dec.Decode(new(any)); err != io.EOF {
-			return nil, errors.New("invalid JSON secret import")
+		if err := DecodeJSON(data, &payload); err != nil {
+			return nil, err
 		}
 		entries = payload.Entries
 	case "env":
@@ -93,6 +88,23 @@ func Parse(data []byte, format, namespace string) ([]local.Entry, error) {
 	return entries, nil
 }
 
+// DecodeJSON decodes a single value from size-checked input. It rejects invalid
+// UTF-8, unknown struct fields and duplicate keys under encoding/json's case folding.
+func DecodeJSON(data []byte, dst any) error {
+	if !utf8.Valid(data) {
+		return errInvalidUTF8
+	}
+	if err := jsonObjectKeys(json.NewDecoder(bytes.NewReader(data)), 0); err != nil {
+		return errors.New("invalid JSON secret import or duplicate object key")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(dst) != nil || dec.Decode(new(any)) != io.EOF {
+		return errors.New("invalid JSON secret import")
+	}
+	return nil
+}
+
 func jsonObjectKeys(dec *json.Decoder, depth int) error {
 	if depth > 16 {
 		return errors.New("JSON nesting exceeds limit")
@@ -116,6 +128,7 @@ func jsonObjectKeys(dec *json.Decoder, depth int) error {
 			if !ok {
 				return errors.New("invalid object key")
 			}
+			name = strings.Map(foldJSONRune, name)
 			if _, exists := seen[name]; exists {
 				return errors.New("duplicate object key")
 			}
@@ -135,6 +148,16 @@ func jsonObjectKeys(dec *json.Decoder, depth int) error {
 	}
 	_, err = dec.Token()
 	return err
+}
+
+func foldJSONRune(r rune) rune {
+	for {
+		next := unicode.SimpleFold(r)
+		if next <= r {
+			return next
+		}
+		r = next
+	}
 }
 
 func parseEnv(input, namespace string) ([]local.Entry, error) {

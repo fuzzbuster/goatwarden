@@ -112,7 +112,7 @@ func Register(srv *api.Server, opts Options) error {
 	}
 
 	srv.SetApproverSessionAuth(ui.authenticateRESTSession)
-	ui.registerRoutes(srv.Echo())
+	ui.registerRoutes(srv.Echo(), srv.SSELifecycle)
 	return nil
 }
 
@@ -160,7 +160,7 @@ func parseTemplates(localEnabled bool) (map[string]*template.Template, map[strin
 	return pages, partials, nil
 }
 
-func (u *UI) registerRoutes(e *echo.Echo) {
+func (u *UI) registerRoutes(e *echo.Echo, sseLifecycle echo.MiddlewareFunc) {
 	e.Use(u.secretCachePolicy)
 	e.GET("/static/htmx.min.js", u.serveStaticAsset("static/htmx.min.js", "application/javascript; charset=utf-8"))
 	e.GET("/static/style.css", u.serveStaticAsset("static/style.css", "text/css; charset=utf-8"))
@@ -173,7 +173,7 @@ func (u *UI) registerRoutes(e *echo.Echo) {
 	authed := e.Group("", u.requireWebSession)
 	authed.POST("/logout", u.handleLogout, u.requireCSRF)
 	authed.GET("/approvals", u.handleApprovalsList)
-	authed.GET("/approvals/events", u.handleApprovalsEventsSSE)
+	authed.GET("/approvals/events", u.handleApprovalsEventsSSE, sseLifecycle)
 	authed.GET("/approvals/:id", u.handleApprovalDetail)
 	authed.POST("/approvals/:id/approve", u.handleApprove, u.requireCSRF)
 	authed.POST("/approvals/:id/deny", u.handleDeny, u.requireCSRF)

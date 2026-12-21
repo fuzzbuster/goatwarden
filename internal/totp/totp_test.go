@@ -133,7 +133,7 @@ func TestParseOptions(t *testing.T) {
 			if got := params.ValidUntil(now); !got.Equal(time.Unix(tc.until, 0)) {
 				t.Fatalf("ValidUntil = %v, want Unix %d", got, tc.until)
 			}
-			if err := totp.Validate(tc.raw); err != nil {
+			if err := totp.Validate(tc.raw, now); err != nil {
 				t.Fatalf("Validate: %v", err)
 			}
 		})
@@ -195,7 +195,7 @@ func TestParseSafeErrors(t *testing.T) {
 			if strings.Contains(err.Error(), seed) || strings.Contains(err.Error(), tc.input) {
 				t.Fatal("Parse error contains authenticator input")
 			}
-			if err := totp.Validate(tc.input); err == nil || err.Error() != tc.want {
+			if err := totp.Validate(tc.input, time.Unix(59, 0)); err == nil || err.Error() != tc.want {
 				t.Fatalf("Validate error = %v, want %q", err, tc.want)
 			}
 		})
@@ -242,5 +242,29 @@ func TestTimeBounds(t *testing.T) {
 	}
 	if got := params.ValidUntil(time.Unix(9223372036854775800, 0)); !got.IsZero() {
 		t.Fatalf("overflowing ValidUntil = %v, want zero", got)
+	}
+}
+
+func TestValidUntilRFC3339Range(t *testing.T) {
+	lastSecond := time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
+	for _, tc := range []struct {
+		name, period string
+		now, want    time.Time
+	}{
+		{"last valid second", "1", lastSecond.Add(-time.Second), lastSecond},
+		{"next second outside range", "1", lastSecond, time.Time{}},
+		{"period outside range", "300000000000", time.Unix(59, 0), time.Time{}},
+		{"maximum parsed period", "9223372036854775807", time.Unix(59, 0), time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params, err := totp.Parse(rfcSHA1Seed + "?period=" + tc.period)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer params.Clear()
+			if got := params.ValidUntil(tc.now); !got.Equal(tc.want) {
+				t.Fatalf("ValidUntil = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

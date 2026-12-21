@@ -102,7 +102,13 @@ func (s *Server) handleGetRequest(c echo.Context) error {
 		return writeError(c, http.StatusBadRequest, "invalid_request", err.Error())
 	}
 
-	view, err := s.svc.GetRequest(c.Request().Context(), ag, reqID, waitDuration)
+	ctx := c.Request().Context()
+	if waitDuration > 0 {
+		waitCtx, cancel := s.withWaitContext(ctx)
+		defer cancel()
+		ctx = waitCtx
+	}
+	view, err := s.svc.GetRequest(ctx, ag, reqID, waitDuration)
 	if err != nil {
 		switch {
 		case errors.Is(err, context.Canceled):

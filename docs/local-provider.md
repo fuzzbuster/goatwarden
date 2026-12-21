@@ -103,7 +103,7 @@ Create an Agent with `goatwarden admin agents create`, then use the existing `go
 ./goatwarden run -s dev/APP_PASSWORD -r "Run application" -- ./application
 ```
 
-TOTP generates a code at redemption using the Broker clock. Keep that clock synchronized and use the code before its reported expiry. The shared parser accepts Base32 keys and RFC 6238 `otpauth://totp` URIs with SHA-1, SHA-256, or SHA-512, 6–8 digits, and a positive period.
+TOTP generates a code at redemption using the Broker clock. Keep that clock synchronized and use the code before its reported expiry. The shared parser accepts Base32 keys and RFC 6238 `otpauth://totp` URIs with SHA-1, SHA-256, or SHA-512, 6–8 digits, and a positive period. The local provider rejects a new or updated TOTP entry if the current period ends outside the RFC 3339 date range.
 
 ## Inspect storage and audit
 

@@ -163,7 +163,7 @@ func (p *Provider) validate(entry Entry, requireCAS bool) error {
 		return ErrInvalidInput
 	}
 	if entry.Kind == KindTOTP {
-		if err := totp.Validate(entry.Value); err != nil {
+		if err := totp.Validate(entry.Value, p.clock.Now()); err != nil {
 			return ErrInvalidInput
 		}
 	}
@@ -449,12 +449,12 @@ func (p *Provider) Reveal(ctx context.Context, actor Actor, ref, purpose string)
 			}
 			defer params.Clear()
 			now := p.clock.Now()
-			result.Code, err = totp.Generate(params, now)
-			if err != nil {
-				return ErrCorrupt
-			}
 			until := params.ValidUntil(now)
 			if until.IsZero() {
+				return ErrTOTPExpiry
+			}
+			result.Code, err = totp.Generate(params, now)
+			if err != nil {
 				return ErrCorrupt
 			}
 			result.ValidUntil = &until
@@ -508,6 +508,10 @@ func (p *Provider) FetchVersioned(ctx context.Context, refs []string) (map[strin
 				clear(plain)
 				if parseErr != nil {
 					return ErrCorrupt
+				}
+				if params.ValidUntil(now).IsZero() {
+					params.Clear()
+					return ErrTOTPExpiry
 				}
 				code, generateErr := totp.Generate(params, now)
 				params.Clear()

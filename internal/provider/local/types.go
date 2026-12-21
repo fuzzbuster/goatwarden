@@ -3,6 +3,7 @@ package local
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/goatwarden/goatwarden/internal/clock"
@@ -14,6 +15,7 @@ var (
 	ErrConflict         = errors.New("local secret version conflict")
 	ErrLocked           = errors.New("local provider is locked")
 	ErrCorrupt          = errors.New("local secret ciphertext is invalid")
+	ErrTOTPExpiry       = fmt.Errorf("%w: TOTP expiry is out of range", ErrCorrupt)
 	ErrAuditUnavailable = errors.New("local audit delivery unavailable; operation may have committed")
 	ErrStorage          = errors.New("local secret storage unavailable")
 )
