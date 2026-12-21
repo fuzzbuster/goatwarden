@@ -16,6 +16,7 @@ import (
 	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
 	"github.com/goatwarden/goatwarden/internal/ent/grant"
 	"github.com/goatwarden/goatwarden/internal/ent/predicate"
+	"github.com/goatwarden/goatwarden/internal/ent/schema"
 )
 
 const (
@@ -2159,7 +2160,7 @@ type AuditEventMutation struct {
 	duration_ms       *int64
 	addduration_ms    *int64
 	client_ip         *string
-	metadata          *map[string]interface{}
+	metadata          *schema.AuditMetadata
 	created_at        *time.Time
 	clearedFields     map[string]struct{}
 	done              bool
@@ -2879,12 +2880,12 @@ func (m *AuditEventMutation) ResetClientIP() {
 }
 
 // SetMetadata sets the "metadata" field.
-func (m *AuditEventMutation) SetMetadata(value map[string]interface{}) {
-	m.metadata = &value
+func (m *AuditEventMutation) SetMetadata(sm schema.AuditMetadata) {
+	m.metadata = &sm
 }
 
 // Metadata returns the value of the "metadata" field in the mutation.
-func (m *AuditEventMutation) Metadata() (r map[string]interface{}, exists bool) {
+func (m *AuditEventMutation) Metadata() (r schema.AuditMetadata, exists bool) {
 	v := m.metadata
 	if v == nil {
 		return
@@ -2895,7 +2896,7 @@ func (m *AuditEventMutation) Metadata() (r map[string]interface{}, exists bool) 
 // OldMetadata returns the old "metadata" field's value of the AuditEvent entity.
 // If the AuditEvent object wasn't provided to the builder, the object is fetched from the database.
 // An error is returned if the mutation operation is not UpdateOne, or the database query fails.
-func (m *AuditEventMutation) OldMetadata(ctx context.Context) (v map[string]interface{}, err error) {
+func (m *AuditEventMutation) OldMetadata(ctx context.Context) (v schema.AuditMetadata, err error) {
 	if !m.op.Is(OpUpdateOne) {
 		return v, errors.New("OldMetadata is only allowed on UpdateOne operations")
 	}
@@ -3207,7 +3208,7 @@ func (m *AuditEventMutation) SetField(name string, value ent.Value) error {
 		m.SetClientIP(v)
 		return nil
 	case auditevent.FieldMetadata:
-		v, ok := value.(map[string]interface{})
+		v, ok := value.(schema.AuditMetadata)
 		if !ok {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}

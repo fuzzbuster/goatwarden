@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -31,11 +32,12 @@ func TestOpenSQLiteAppliesVersionedMigrationsIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 4 ||
+	if len(applied) != 5 ||
 		applied[0].Version != 1 || applied[0].Name != "0001_initial_ent_schema" ||
 		applied[1].Version != 2 || applied[1].Name != "0002_audit_hash_chain_and_complete_guard" ||
 		applied[2].Version != 3 || applied[2].Name != "0003_lease_grants_and_im_messages" ||
-		applied[3].Version != 4 || applied[3].Name != "0004_request_risk_metadata" {
+		applied[3].Version != 4 || applied[3].Name != "0004_request_risk_metadata" ||
+		applied[4].Version != 5 || applied[4].Name != "0005_audit_secret_ref_index" {
 		t.Fatalf("unexpected applied migrations: %+v", applied)
 	}
 	firstAppliedAt := applied[0].AppliedAt
@@ -54,7 +56,7 @@ func TestOpenSQLiteAppliesVersionedMigrationsIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations reopen: %v", err)
 	}
-	if len(applied2) != 4 || !applied2[0].AppliedAt.Equal(firstAppliedAt) {
+	if len(applied2) != 5 || !applied2[0].AppliedAt.Equal(firstAppliedAt) {
 		t.Fatalf("expected idempotent migration record, got %+v (orig appliedAt=%v)", applied2, firstAppliedAt)
 	}
 }
@@ -89,6 +91,7 @@ func TestOpenSQLiteAdoptsLegacyMVPDatabaseAndBackfillsAuditChain(t *testing.T) {
 		SetEventType("agent.created").
 		SetActorType(auditevent.ActorTypeApprover).
 		SetActorID("alice").
+		SetSecretRefs([]string{"prod/LEGACY", "prod/LEGACY"}).
 		SetMetadata(map[string]any{"agent_id": "ag-legacy-1"}).
 		SetCreatedAt(createdAt).
 		Save(ctx); err != nil {
@@ -110,8 +113,8 @@ func TestOpenSQLiteAdoptsLegacyMVPDatabaseAndBackfillsAuditChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 4 || applied[0].Version != 1 || applied[1].Version != 2 || applied[2].Version != 3 || applied[3].Version != 4 {
-		t.Fatalf("expected migrations 1..4 recorded, got %+v", applied)
+	if len(applied) != 5 || applied[0].Version != 1 || applied[1].Version != 2 || applied[2].Version != 3 || applied[3].Version != 4 || applied[4].Version != 5 {
+		t.Fatalf("expected migrations 1..5 recorded, got %+v", applied)
 	}
 
 	ag, err := st.GetAgentByID(ctx, "ag-legacy-1")
@@ -120,6 +123,11 @@ func TestOpenSQLiteAdoptsLegacyMVPDatabaseAndBackfillsAuditChain(t *testing.T) {
 	}
 	if ag.Name != "legacy-agent" || len(ag.Tags) != 1 || ag.Tags[0] != "prod" {
 		t.Fatalf("legacy agent data mutated: %+v", ag)
+	}
+
+	legacy, err := st.QueryAuditEvents(ctx, store.AuditQueryFilter{SecretRef: "prod/LEGACY", Limit: 10})
+	if err != nil || legacy.Total != 1 || len(legacy.Events) != 1 || legacy.Events[0].ID != "ev-legacy-1" {
+		t.Fatalf("legacy Secret Reference index differs: %v, %v", legacy, err)
 	}
 
 	// Appending a new Audit Event chains seamlessly onto the backfilled legacy event.
@@ -323,5 +331,38 @@ func TestRunInTxRollbackAndConcurrentCASGrantConsumptionAndCompleteGuard(t *test
 	ok2, err := st.CASMarkAccessRequestCompleted(ctx, "req-1", "ag-1", now.Add(11*time.Second))
 	if err != nil || ok2 {
 		t.Fatalf("second CASMarkAccessRequestCompleted = (%v, %v), want (false, nil)", ok2, err)
+	}
+}
+
+func TestSQLiteDatabasesKeepDistinctPaths(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	for _, paths := range [][2]string{
+		{filepath.Join(dir, "audit #1?mode=memory.sqlite"), filepath.Join(dir, "audit #2?mode=memory.sqlite")},
+		{":memory:", ":memory:"},
+	} {
+		first, err := entstore.OpenSQLite(ctx, paths[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = first.Close() })
+		second, err := entstore.OpenSQLite(ctx, paths[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = second.Close() })
+		if _, err := first.CreateAgent(ctx, store.CreateAgentParams{
+			ID: "only-in-first", Name: "agent", KeyPrefix: "fixture", KeyHash: "fixture", CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := second.GetAgentByID(ctx, "only-in-first"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("opened databases share state: %v", err)
+		}
+	}
+	for _, name := range []string{"audit #1?mode=memory.sqlite", "audit #2?mode=memory.sqlite"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("path %q was not created literally: %v", name, err)
+		}
 	}
 }

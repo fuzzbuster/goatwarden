@@ -11,6 +11,7 @@ import (
 	"entgo.io/ent/dialect/sql/sqlgraph"
 	"entgo.io/ent/schema/field"
 	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
+	"github.com/goatwarden/goatwarden/internal/ent/schema"
 )
 
 // AuditEventCreate is the builder for creating a AuditEvent entity.
@@ -157,7 +158,7 @@ func (_c *AuditEventCreate) SetNillableClientIP(v *string) *AuditEventCreate {
 }
 
 // SetMetadata sets the "metadata" field.
-func (_c *AuditEventCreate) SetMetadata(v map[string]interface{}) *AuditEventCreate {
+func (_c *AuditEventCreate) SetMetadata(v schema.AuditMetadata) *AuditEventCreate {
 	_c.mutation.SetMetadata(v)
 	return _c
 }

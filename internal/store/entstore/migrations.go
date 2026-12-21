@@ -3,6 +3,7 @@ package entstore
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"fmt"
 	"time"
 
@@ -14,7 +15,11 @@ type schemaMigration struct {
 	Version int
 	Name    string
 	Up      func(ctx context.Context, db *sql.DB, client *ent.Client) error
+	SQL     string
 }
+
+//go:embed 0005_audit_secret_ref_index.sql
+var auditSecretRefIndexSQL string
 
 // schemaMigrations lists all ordered, versioned schema migrations.
 // Version 1 adopts both fresh databases and legacy MVP databases previously
@@ -42,6 +47,11 @@ var schemaMigrations = []schemaMigration{
 		Version: 4,
 		Name:    "0004_request_risk_metadata",
 		Up:      migrateV4RequestRiskMetadata,
+	},
+	{
+		Version: 5,
+		Name:    "0005_audit_secret_ref_index",
+		SQL:     auditSecretRefIndexSQL,
 	},
 }
 
@@ -260,19 +270,48 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		if applied[m.Version] {
 			continue
 		}
+		if m.SQL != "" {
+			if err := applySQLMigration(ctx, db, m); err != nil {
+				return fmt.Errorf("migration %d (%s): %w", m.Version, m.Name, err)
+			}
+			continue
+		}
 		if err := m.Up(ctx, db, client); err != nil {
 			return fmt.Errorf("migration %d (%s): %w", m.Version, m.Name, err)
 		}
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		if _, err := db.ExecContext(
-			ctx,
-			`INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
-			m.Version, m.Name, now,
-		); err != nil {
+		if err := recordMigration(ctx, db, m); err != nil {
 			return fmt.Errorf("record migration %d (%s): %w", m.Version, m.Name, err)
 		}
 	}
 	return nil
+}
+
+func applySQLMigration(ctx context.Context, db *sql.DB, m schemaMigration) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Recheck under the write lock in case another Broker migrated the file.
+	var applied bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?)", m.Version).
+		Scan(&applied); err != nil || applied {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, m.SQL); err != nil {
+		return err
+	}
+	if err := recordMigration(ctx, tx, m); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func recordMigration(ctx context.Context, db sqlExecer, m schemaMigration) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+		m.Version, m.Name, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 func loadAppliedVersionSet(ctx context.Context, db *sql.DB) (map[int]bool, error) {

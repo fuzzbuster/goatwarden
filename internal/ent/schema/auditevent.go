@@ -1,10 +1,22 @@
 package schema
 
 import (
+	"bytes"
+	"encoding/json"
+
 	"entgo.io/ent"
 	"entgo.io/ent/schema/field"
 	"entgo.io/ent/schema/index"
 )
+
+// AuditMetadata preserves numeric JSON tokens used to compute the audit hash.
+type AuditMetadata map[string]any
+
+func (m *AuditMetadata) UnmarshalJSON(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode((*map[string]any)(m))
+}
 
 // AuditEvent holds the schema definition for an immutable Broker Audit Event.
 type AuditEvent struct {
@@ -26,7 +38,7 @@ func (AuditEvent) Fields() []ent.Field {
 		field.Int("exit_code").Optional().Nillable().Immutable(),
 		field.Int64("duration_ms").Optional().Nillable().Immutable(),
 		field.String("client_ip").Optional().Nillable().Immutable(),
-		field.JSON("metadata", map[string]any{}).Optional().Immutable(),
+		field.JSON("metadata", AuditMetadata{}).Optional().Immutable(),
 		field.Time("created_at").Immutable(),
 	}
 }

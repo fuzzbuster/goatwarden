@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	entsql "entgo.io/ent/dialect/sql"
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/goatwarden/goatwarden/internal/ent"
 	"github.com/goatwarden/goatwarden/internal/ent/accessrequest"
@@ -887,10 +888,23 @@ func (r *repo) QueryAuditEvents(ctx context.Context, filter store.AuditQueryFilt
 		q = q.Where(auditevent.CreatedAtLTE(filter.To.UTC()))
 	}
 
+	exactRef := filter.SecretRef != "" && !strings.Contains(filter.SecretRef, "*")
+	if exactRef {
+		ref := filter.SecretRef
+		q.Where(func(s *entsql.Selector) {
+			index := entsql.Table("audit_secret_refs")
+			matches := entsql.Select(index.C("event_id")).From(index).Where(entsql.EQ(index.C("ref"), ref))
+			s.Where(entsql.In(s.C(auditevent.FieldID), matches))
+		})
+		filter.SecretRef = ""
+	}
 	if filter.Agent == "" && filter.SecretRef == "" {
 		total, err := q.Clone().Count(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("count audit events: %w", err)
+		}
+		if exactRef && filter.Limit == 0 {
+			return &store.AuditQueryResult{Events: []*store.AuditEvent{}, Total: total}, nil
 		}
 		rows, err := q.
 			Order(ent.Desc(auditevent.FieldCreatedAt), ent.Desc(auditevent.FieldID)).
@@ -1166,9 +1180,6 @@ func auditEventMatchesAgent(ev *ent.AuditEvent, aliases map[string]struct{}) boo
 }
 
 func auditEventMatchesSecretRef(ev *ent.AuditEvent, filter string) bool {
-	if !strings.Contains(filter, "*") {
-		return slices.Contains(ev.SecretRefs, filter)
-	}
 	for _, ref := range ev.SecretRefs {
 		if matched, err := doublestar.Match(filter, ref); err == nil && matched {
 			return true

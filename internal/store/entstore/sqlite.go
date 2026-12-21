@@ -137,17 +137,25 @@ func buildSQLiteDSN(path string) string {
 		}
 		return path + sep + "_txlock=immediate"
 	}
-	if isMemoryPath(path) {
-		return "file:memdb?mode=memory&cache=shared&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"
+	if path == ":memory:" {
+		return "file::memory:?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"
 	}
 	q := url.Values{}
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Set("_txlock", "immediate")
-	return "file:" + path + "?" + q.Encode()
+	filePath := url.URL{Path: path}
+	return "file:" + filePath.EscapedPath() + "?" + q.Encode()
 }
 
 func isMemoryPath(path string) bool {
-	return path == ":memory:" || strings.Contains(path, "mode=memory")
+	if path == ":memory:" {
+		return true
+	}
+	if !strings.HasPrefix(path, "file:") {
+		return false
+	}
+	uri, err := url.Parse(path)
+	return err == nil && (uri.Opaque == ":memory:" || uri.Query().Get("mode") == "memory")
 }

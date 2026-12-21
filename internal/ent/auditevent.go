@@ -11,6 +11,7 @@ import (
 	"entgo.io/ent"
 	"entgo.io/ent/dialect/sql"
 	"github.com/goatwarden/goatwarden/internal/ent/auditevent"
+	"github.com/goatwarden/goatwarden/internal/ent/schema"
 )
 
 // AuditEvent is the model entity for the AuditEvent schema.
@@ -43,7 +44,7 @@ type AuditEvent struct {
 	// ClientIP holds the value of the "client_ip" field.
 	ClientIP *string `json:"client_ip,omitempty"`
 	// Metadata holds the value of the "metadata" field.
-	Metadata map[string]interface{} `json:"metadata,omitempty"`
+	Metadata schema.AuditMetadata `json:"metadata,omitempty"`
 	// CreatedAt holds the value of the "created_at" field.
 	CreatedAt    time.Time `json:"created_at,omitempty"`
 	selectValues sql.SelectValues
