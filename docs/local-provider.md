@@ -56,7 +56,7 @@ Create an entry from an existing secret input file, then inspect its metadata.
 
 ```sh
 ./goatwarden admin secrets set dev/APP_PASSWORD --file ./password-input --expected-version 0
-./goatwarden admin secrets show dev/APP_PASSWORD --json
+./goatwarden admin secrets show dev/APP_PASSWORD
 ```
 
 `set` reads stdin when no input file is provided. Its required `--expected-version` is 0 for a new entry. Updating or deleting an existing entry uses its current version. A concurrent update produces a conflict instead of overwriting the newer version.

@@ -155,10 +155,10 @@ policy:
         environment = dict(os.environ, GOATWARDEN_URL=self.url, GOATWARDEN_APPROVER_TOKEN=self.token)
         result = subprocess.run([self.binary, "admin", *args], input=input_value, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment, timeout=15)
-        self.check(result.returncode == 0, f"CLI {' '.join(args[:2])} succeeds")
-        self.assert_no_plaintext((result.stdout + result.stderr).encode(), f"CLI {' '.join(args[:2])} output omits secrets")
         with open(self.path / "cli.log", "a") as output:
             output.write(result.stdout + result.stderr)
+        self.check(result.returncode == 0, f"CLI {' '.join(args[:2])} succeeds")
+        self.assert_no_plaintext((result.stdout + result.stderr).encode(), f"CLI {' '.join(args[:2])} output omits secrets")
         return result.stdout
 
     def run(self):
@@ -252,7 +252,7 @@ policy:
         self.secret_values.append(cli_value)
         self.cli("secrets", "set", "dev/CLI_PASSWORD", "--expected-version", "0", input_value=cli_value)
         self.cli("secrets", "list", "--json")
-        self.cli("secrets", "show", "dev/CLI_PASSWORD", "--json")
+        self.cli("secrets", "show", "dev/CLI_PASSWORD")
         self.check(self.reveal("dev/CLI_PASSWORD")["value"] == cli_value, "CLI stdin stores exact requested value")
         cli_json = self.write_private("cli-import.json", json.dumps({"entries": [{
             "secret_ref": "dev/CLI_JSON", "kind": "secret", "value": cli_value,
@@ -339,7 +339,13 @@ def main():
     broker = LiveBroker(args.binary, artifact_dir)
     try:
         broker.run()
-    except Exception:
+    except Exception as error:
+        (broker.path / "failure.json").write_text(json.dumps({
+            "status": "failed", "error_type": type(error).__name__,
+            "stage": str(error) if isinstance(error, AssertionError) else "unexpected exception",
+            "passed_checks": broker.passes,
+            "source_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        }, indent=2) + "\n")
         broker.stop()
         raise
     finally:
