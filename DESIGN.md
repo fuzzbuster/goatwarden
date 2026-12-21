@@ -1,0 +1,55 @@
+---
+name: Goatwarden Broker
+description: Authenticated HTMX management interface
+colors:
+  background: "#0f172a"
+  surface: "#1e293b"
+  surface-alt: "#0b1220"
+  border: "#334155"
+  text: "#f1f5f9"
+  muted: "#94a3b8"
+  accent: "#38bdf8"
+  accent-hover: "#0ea5e9"
+rounded:
+  card: "0.625rem"
+  control: "0.45rem"
+spacing:
+  page-margin: "1.5rem"
+  page-padding: "1.25rem"
+---
+
+## Overview
+
+Goatwarden uses its existing dark management interface. The Secrets flow extends the same system as Approvals, Leases, and Audit Events. The interface favors clear task labels and visible operation results.
+
+## Colors
+
+Use the existing CSS variables in `internal/webui/static/style.css`. Accent identifies primary actions and active navigation. Success, warning, and error states use the existing semantic colors with text labels.
+
+## Typography
+
+Use the existing system sans-serif stack for controls and prose. Use monospace for Secret References, versions, IDs, and structured data. Existing page headings use 1.4rem; normal controls use 0.9rem.
+
+## Layout
+
+Authenticated pages use the wrapping top bar and a centered container up to 1120px wide. Group related controls and align filters with neighboring pages. On small screens, wrap actions and preserve readable references without horizontal page overflow.
+
+## Elevation & Depth
+
+Separate sections with existing surface fills and full borders. Keep normal management forms in the page flow. Deletion confirmation names the affected reference before its final action.
+
+## Shapes
+
+Use the existing card and control corner radii. Maintain the established button, input, badge, and table shapes.
+
+## Components
+
+Reuse `.btn`, `.form-group`, `.filter-grid`, `.table-wrap`, `.alert`, and the existing navigation. Forms have visible labels and error feedback. Empty states offer a next action. Secret reveal is deliberate, non-cacheable, and temporary; existing values never populate edit fields.
+
+## Do's and Don'ts
+
+- **Do** use the existing palette and system fonts.
+- **Do** provide keyboard focus, descriptive labels, and responsive action placement.
+- **Do** distinguish successful changes, unchanged imports, and failed operations.
+- **Don't** display secret values in lists, errors, audit rows, or edit defaults.
+- **Don't** replace neighboring page layouts or add decorative motion to management tasks.

@@ -50,8 +50,20 @@ func (u *UI) requireWebSession(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		sess, ok := u.currentSession(c)
 		if !ok {
+			if isSecretRoute(c) {
+				if err := u.auditSecretRejection(c, "unauthorized"); err != nil {
+					return err
+				}
+				if c.Response().Committed {
+					return nil
+				}
+			}
 			target := "/login"
-			if reqURI := sanitizeNextURL(c.Request().URL.RequestURI()); reqURI != "" {
+			reqURI := sanitizeNextURL(c.Request().URL.RequestURI())
+			if isSecretRoute(c) {
+				reqURI = "/secrets"
+			}
+			if reqURI != "" {
 				target = "/login?next=" + url.QueryEscape(reqURI)
 			}
 			if isHTMXRequest(c) {
@@ -73,6 +85,14 @@ func (u *UI) requireCSRF(next echo.HandlerFunc) echo.HandlerFunc {
 		sess := webSessionFromContext(c)
 		provided := extractRequestCSRF(c)
 		if !constantTimeEqual(provided, sess.CSRFToken) {
+			if isSecretRoute(c) {
+				if err := u.auditSecretRejection(c, "csrf"); err != nil {
+					return err
+				}
+				if c.Response().Committed {
+					return nil
+				}
+			}
 			return c.String(http.StatusForbidden, "invalid or missing CSRF token")
 		}
 		return next(c)

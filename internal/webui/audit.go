@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/goatwarden/goatwarden/internal/broker"
+	"github.com/goatwarden/goatwarden/internal/provider/local"
 	"github.com/labstack/echo/v4"
 )
 
@@ -53,17 +54,19 @@ type auditPageData struct {
 	EventTypes   []string
 }
 
-var knownAuditEventTypes = []string{
+var knownAuditEventTypes = append([]string{
 	broker.AuditEventRequestCreated,
 	broker.AuditEventRequestAutoApproved,
 	broker.AuditEventRequestApproved,
+	broker.AuditEventRequestLeaseApproved,
 	broker.AuditEventRequestDenied,
 	broker.AuditEventRequestExpired,
 	broker.AuditEventGrantRedeemed,
+	broker.AuditEventGrantRevoked,
 	broker.AuditEventCommandCompleted,
 	broker.AuditEventAgentCreated,
 	broker.AuditEventAgentRevoked,
-}
+}, local.EventTypes...)
 
 func (u *UI) handleAuditView(c echo.Context) error {
 	form, filter, parseErr := parseWebAuditFilter(c)
@@ -249,6 +252,13 @@ func toAuditEventVM(ev broker.AuditEventView) auditEventVM {
 	if ev.Metadata != nil {
 		if note, ok := ev.Metadata["decision_note"].(string); ok && note != "" {
 			outcomeParts = append(outcomeParts, note)
+		}
+		if strings.HasPrefix(ev.EventType, "secret.") {
+			for _, key := range []string{"result", "source", "previous_version", "version", "operation_id"} {
+				if value, ok := ev.Metadata[key]; ok {
+					outcomeParts = append(outcomeParts, fmt.Sprintf("%s=%v", key, value))
+				}
+			}
 		}
 	}
 

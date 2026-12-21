@@ -219,7 +219,7 @@ func New(opts Options) (*Service, error) {
 		})
 	}
 
-	return &Service{
+	svc := &Service{
 		store:               opts.Store,
 		provider:            opts.Provider,
 		policy:              opts.Policy,
@@ -239,7 +239,11 @@ func New(opts Options) (*Service, error) {
 		leaseDefaultMaxUses: opts.LeaseDefaultMaxUses,
 		maxPollWait:         opts.MaxPollWait,
 		maxPendingPerAgent:  maxPending,
-	}, nil
+	}
+	if err := svc.attachLocalAudit(context.Background()); err != nil {
+		return nil, err
+	}
+	return svc, nil
 }
 
 // AddTerminalHook registers a callback invoked asynchronously whenever a pending

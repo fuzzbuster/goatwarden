@@ -13,6 +13,11 @@
 .env
 .env.local
 deploy/goatwarden.yaml
+deploy/goatwarden.local.docker.yaml
+/local-provider.key
+/approver-token
+/session-secret
+/goatwarden.local.yaml
 e2e/.tmp/
 __pycache__/
 *.pyc

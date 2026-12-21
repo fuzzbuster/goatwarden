@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/goatwarden/goatwarden/internal/broker"
@@ -25,6 +26,10 @@ type Server struct {
 	logger       *slog.Logger
 	sseKeepalive time.Duration
 	sessionAuth  ApproverSessionAuthenticator
+	cleanupMu    sync.Mutex
+	cleanup      func() error
+	cleanupOnce  sync.Once
+	cleanupErr   error
 }
 
 type apiError struct {
@@ -62,6 +67,7 @@ func New(svc *broker.Service, opts Options) (*Server, error) {
 		logger:       logger,
 		sseKeepalive: keepalive,
 	}
+	s.echo.Pre(noStoreSecrets)
 	s.registerRoutes()
 	return s, nil
 }
@@ -75,6 +81,14 @@ func (s *Server) registerRoutes() {
 	admin.POST("/agents", s.handleCreateAgent)
 	admin.GET("/agents", s.handleListAgents)
 	admin.POST("/agents/:id/revoke", s.handleRevokeAgent)
+
+	secrets := admin.Group("/secrets", s.requireLocalSecrets)
+	secrets.GET("", s.handleListLocalSecrets)
+	secrets.GET("/item", s.handleGetLocalSecret)
+	secrets.PUT("/item", s.handleSetLocalSecret)
+	secrets.DELETE("/item", s.handleDeleteLocalSecret)
+	secrets.POST("/reveal", s.handleRevealLocalSecret)
+	secrets.POST("/import", s.handleImportLocalSecrets)
 
 	approvals := s.echo.Group("/v1/approvals", s.requireApprover)
 	approvals.GET("", s.handleListApprovals)
@@ -114,6 +128,26 @@ func (s *Server) Echo() *echo.Echo {
 // Service returns the underlying Broker domain Service.
 func (s *Server) Service() *broker.Service {
 	return s.svc
+}
+
+// SetCleanup registers resource cleanup before the server is served or closed.
+func (s *Server) SetCleanup(fn func() error) {
+	s.cleanupMu.Lock()
+	s.cleanup = fn
+	s.cleanupMu.Unlock()
+}
+
+// Close releases resources once and preserves the cleanup result for callers.
+func (s *Server) Close() error {
+	s.cleanupOnce.Do(func() {
+		s.cleanupMu.Lock()
+		cleanup := s.cleanup
+		s.cleanupMu.Unlock()
+		if cleanup != nil {
+			s.cleanupErr = cleanup()
+		}
+	})
+	return s.cleanupErr
 }
 
 // RegisterCallbackRoute mounts an inbound IM/Webhook callback handler under

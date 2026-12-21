@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
+	"github.com/goatwarden/goatwarden/internal/provider/local"
 	"github.com/goatwarden/goatwarden/internal/risk"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/google/uuid"
@@ -83,6 +85,22 @@ type AccessRequestView struct {
 // the request (and an immediate one_shot Grant if auto-approved), writes Audit
 // Events, and triggers asynchronous pending notifications when approval is needed.
 func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input CreateRequestInput) (*AccessRequestView, error) {
+	if s.LocalSecretsEnabled() {
+		for _, ref := range input.SecretRefs {
+			ns, _, err := provider.ParseSecretRef(ref)
+			if err != nil || !local.SafeRef(ref) || !slices.Contains(s.namespaces, ns) {
+				actor := normalizeLocalActor(local.Actor{Source: "api", ClientIP: input.ClientIP})
+				_, auditErr := s.store.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+					ID: uuid.NewString(), EventType: "secret.access_rejected", ActorType: store.AuditActorTypeAgent,
+					ActorID: ag.ID, ClientIP: &actor.ClientIP, Metadata: map[string]any{"source": "api", "result": "invalid_input"}, CreatedAt: s.clock.Now().UTC(),
+				})
+				if auditErr != nil {
+					return nil, local.ErrAuditUnavailable
+				}
+				return nil, ErrInvalidInput
+			}
+		}
+	}
 	if allowed, retryAfter := s.requestLimiter.Allow(ag.ID); !allowed {
 		return nil, &RateLimitError{RetryAfter: retryAfter}
 	}

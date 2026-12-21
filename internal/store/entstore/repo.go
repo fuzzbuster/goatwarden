@@ -767,6 +767,26 @@ func (r *repo) CreateAuditEvent(ctx context.Context, p store.CreateAuditEventPar
 		}
 		return created, nil
 	}
+	if existing, err := r.auditEvents.Get(ctx, p.ID); err == nil {
+		ev := toStoreAuditEvent(existing)
+		if err := r.enrichAuditChainFields(ctx, []*store.AuditEvent{ev}); err != nil {
+			return nil, err
+		}
+		candidate := &store.AuditEvent{
+			ID: p.ID, EventType: p.EventType, ActorType: p.ActorType, ActorID: p.ActorID,
+			RequestID: p.RequestID, GrantID: p.GrantID, SecretRefs: p.SecretRefs,
+			CommandOrAction: p.CommandOrAction, Reason: p.Reason, Decision: p.Decision,
+			ExitCode: p.ExitCode, DurationMS: p.DurationMS, ClientIP: p.ClientIP,
+			Metadata: p.Metadata, CreatedAt: p.CreatedAt, Seq: ev.Seq, PrevHash: ev.PrevHash,
+		}
+		hash, err := store.ComputeAuditEventHash(candidate)
+		if err != nil || hash != ev.EventHash {
+			return nil, fmt.Errorf("audit event id already exists with different content")
+		}
+		return ev, nil
+	} else if !ent.IsNotFound(err) {
+		return nil, err
+	}
 
 	b := r.auditEvents.Create().
 		SetID(p.ID).

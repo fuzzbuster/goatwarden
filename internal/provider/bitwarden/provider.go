@@ -13,6 +13,7 @@ import (
 
 	"github.com/goatwarden/goatwarden/internal/clock"
 	"github.com/goatwarden/goatwarden/internal/provider"
+	"github.com/goatwarden/goatwarden/internal/totp"
 )
 
 const (
@@ -501,12 +502,12 @@ func extractCipherValue(c SyncCipher, kr *keyRing, fieldSpec string, clk clock.C
 		if err != nil {
 			return "", fmt.Errorf("decrypt login totp: %w", err)
 		}
-		params, err := parseTOTPSecret(encTOTP)
+		params, err := totp.Parse(encTOTP)
 		if err != nil {
 			return "", fmt.Errorf("parse login totp: %w", err)
 		}
-		defer clear(params.secret)
-		code, err := generateTOTP(params, clk.Now())
+		defer params.Clear()
+		code, err := totp.Generate(params, clk.Now())
 		if err != nil {
 			return "", fmt.Errorf("generate login totp: %w", err)
 		}

@@ -1,0 +1,25 @@
+# Standalone encrypted local provider. Set the referenced credentials before startup.
+server:
+  listen_addr: "127.0.0.1:8080"
+  external_url: "http://127.0.0.1:8080"
+database:
+  path: "./data/goatwarden.db"
+web:
+  session_secret: "env:GOATWARDEN_SESSION_SECRET"
+  cookie_secure: false
+approvers:
+  - id: "admin"
+    token: "env:GOATWARDEN_APPROVER_TOKEN"
+provider:
+  type: "local"
+  local:
+    path: "./data/local-secrets.db"
+    key: "file:./local-provider.key"
+  namespaces:
+    dev: {}
+    prod: {}
+policy:
+  rules:
+    - name: "require-approval"
+      secret_refs: ["dev/*", "prod/*"]
+      effect: "require_approval"

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,9 +21,11 @@ import (
 	"github.com/goatwarden/goatwarden/internal/imchannel"
 	"github.com/goatwarden/goatwarden/internal/provider"
 	"github.com/goatwarden/goatwarden/internal/provider/bitwarden"
+	"github.com/goatwarden/goatwarden/internal/provider/local"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/goatwarden/goatwarden/internal/store/entstore"
 	"github.com/goatwarden/goatwarden/internal/webui"
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
 
@@ -48,7 +51,7 @@ func newServerCmd() *cobra.Command {
 	return cmd
 }
 
-func runServer(parentCtx context.Context, cfg *config.Config) error {
+func runServer(parentCtx context.Context, cfg *config.Config) (runErr error) {
 	logger := newLogger(cfg.Log.Level)
 
 	ctx, stop := signal.NotifyContext(parentCtx, syscall.SIGINT, syscall.SIGTERM)
@@ -66,7 +69,15 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 		return err
 	}
 	if cleanup != nil {
-		defer cleanup()
+		defer func() {
+			if err := cleanup(); err != nil {
+				if runErr == nil {
+					runErr = err
+				} else {
+					logger.Error("secret provider cleanup failed", "error", err)
+				}
+			}
+		}()
 	}
 
 	srv.Service().StartExpiryLoop(ctx, time.Second)
@@ -104,7 +115,10 @@ func runServer(parentCtx context.Context, cfg *config.Config) error {
 // Echo REST API Server, wires interactive IM channels/callbacks, and mounts
 // the embedded HTMX Web UI.
 func BuildServer(cfg *config.Config, st store.Store, clk clock.Clock, logger *slog.Logger) (*api.Server, error) {
-	srv, _, _, err := buildServerWithLifecycle(cfg, st, clk, logger)
+	srv, _, cleanup, err := buildServerWithLifecycle(cfg, st, clk, logger)
+	if err == nil && cleanup != nil {
+		srv.SetCleanup(cleanup)
+	}
 	return srv, err
 }
 
@@ -113,20 +127,44 @@ func buildServerWithLifecycle(
 	st store.Store,
 	clk clock.Clock,
 	logger *slog.Logger,
-) (*api.Server, func(context.Context), func(), error) {
+) (*api.Server, func(context.Context), func() error, error) {
+	if clk == nil {
+		clk = clock.RealClock{}
+	}
+	if cfg.Provider.Type == "local" {
+		if err := config.ValidateLocalPaths(cfg.Database.Path, cfg.Provider.Local.Path); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	secretProvider, err := BuildSecretProvider(cfg.Provider, clk)
 	if err != nil {
+		if cfg.Provider.Type == "local" {
+			result := "storage"
+			if errors.Is(err, local.ErrLocked) {
+				result = "locked"
+			}
+			if errors.Is(err, local.ErrCorrupt) {
+				result = "corrupt"
+			}
+			_, auditErr := st.CreateAuditEvent(context.Background(), store.CreateAuditEventParams{
+				ID: uuid.NewString(), EventType: "secret.unlocked", ActorType: store.AuditActorTypeSystem,
+				ActorID: "broker", Metadata: map[string]any{"source": "system", "result": result}, CreatedAt: clk.Now().UTC(),
+			})
+			if auditErr != nil {
+				return nil, nil, nil, local.ErrAuditUnavailable
+			}
+		}
 		return nil, nil, nil, err
 	}
-	var cleanup func()
+	var cleanup func() error
 	if closer, ok := secretProvider.(io.Closer); ok {
-		cleanup = func() { _ = closer.Close() }
+		cleanup = closer.Close
 	}
 
 	policyEngine, err := cfg.Policy.BuildEngine()
 	if err != nil {
 		if cleanup != nil {
-			cleanup()
+			_ = cleanup()
 		}
 		return nil, nil, nil, err
 	}
@@ -151,7 +189,7 @@ func buildServerWithLifecycle(
 	})
 	if err != nil {
 		if cleanup != nil {
-			cleanup()
+			_ = cleanup()
 		}
 		return nil, nil, nil, err
 	}
@@ -159,7 +197,7 @@ func buildServerWithLifecycle(
 	srv, err := api.New(svc, api.Options{Logger: logger})
 	if err != nil {
 		if cleanup != nil {
-			cleanup()
+			_ = cleanup()
 		}
 		return nil, nil, nil, err
 	}
@@ -167,7 +205,7 @@ func buildServerWithLifecycle(
 	pendingNotifier, bgStarter, err := buildNotifiersAndIMChannels(cfg.Notifiers, cfg.Server.ExternalURL, svc, srv, st, clk, logger)
 	if err != nil {
 		if cleanup != nil {
-			cleanup()
+			_ = cleanup()
 		}
 		return nil, nil, nil, err
 	}
@@ -185,7 +223,7 @@ func buildServerWithLifecycle(
 		Logger:                  logger,
 	}); err != nil {
 		if cleanup != nil {
-			cleanup()
+			_ = cleanup()
 		}
 		return nil, nil, nil, err
 	}
@@ -354,6 +392,15 @@ func BuildSecretProvider(cfg config.ProviderConfig, clk clock.Clock) (provider.S
 	switch strings.ToLower(strings.TrimSpace(cfg.Type)) {
 	case "", "memory":
 		return provider.NewMemoryProvider(cfg.Static), nil
+	case "local":
+		key, err := hex.DecodeString(cfg.Local.Key)
+		defer clear(key)
+		if err != nil || len(key) != 32 {
+			return nil, local.ErrInvalidInput
+		}
+		return local.Open(context.Background(), local.Options{
+			Path: cfg.Local.Path, Key: key, Namespaces: cfg.ConfiguredNamespaces(), Clock: clk,
+		})
 	case "infisical":
 		namespaces := make(map[string]provider.InfisicalNamespace, len(cfg.Namespaces))
 		for name, ns := range cfg.Namespaces {

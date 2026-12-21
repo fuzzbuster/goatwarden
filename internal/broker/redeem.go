@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/goatwarden/goatwarden/internal/provider"
+	"github.com/goatwarden/goatwarden/internal/provider/local"
 	"github.com/goatwarden/goatwarden/internal/store"
 	"github.com/google/uuid"
 )
@@ -17,6 +18,20 @@ import (
 // the one_shot Grant and records a grant.redeemed Audit Event, and returns the
 // fetched secret values once. Callers should clear the returned map after use.
 func (s *Service) RedeemRequest(ctx context.Context, ag *store.Agent, reqID, clientIP string) (map[string]string, error) {
+	secrets, err := s.redeemRequest(ctx, ag, reqID, clientIP)
+	if err != nil && s.LocalSecretsEnabled() {
+		var ar *store.AccessRequest
+		if _, parseErr := uuid.Parse(strings.TrimSpace(reqID)); parseErr == nil {
+			ar, _ = s.store.GetOwnedAccessRequest(ctx, strings.TrimSpace(reqID), ag.ID)
+		}
+		if auditErr := s.auditLocalRedemptionFailure(ctx, ar, ag, clientIP, err); auditErr != nil {
+			return nil, auditErr
+		}
+	}
+	return secrets, err
+}
+
+func (s *Service) redeemRequest(ctx context.Context, ag *store.Agent, reqID, clientIP string) (map[string]string, error) {
 	reqID = strings.TrimSpace(reqID)
 	if reqID == "" {
 		return nil, fmt.Errorf("%w: request id is required", ErrInvalidInput)
@@ -69,13 +84,13 @@ func (s *Service) RedeemRequest(ctx context.Context, ag *store.Agent, reqID, cli
 	// Fetch without holding a database transaction or persistently reserving a
 	// use. A failed fetch or Broker restart here leaves the Grant untouched.
 	// Always fetch strictly ar.SecretRefs (least privilege even under a wider Lease).
-	secrets, err := s.fetchApprovedSecrets(ctx, ar.SecretRefs)
+	secrets, versions, err := s.fetchApprovedSecrets(ctx, ar.SecretRefs)
 	if err != nil {
 		s.logger.Warn("secret provider fetch failed during redemption", "request_id", ar.ID, "grant_id", g.ID, "error", err)
-		return nil, fmt.Errorf("%w: %v", ErrProviderFailed, err)
+		return nil, fmt.Errorf("%w: %w", ErrProviderFailed, err)
 	}
 
-	if err := s.finalizeRedemption(ctx, ar, g, ag, clientIP); err != nil {
+	if err := s.finalizeRedemption(ctx, ar, g, ag, clientIP, versions); err != nil {
 		clear(secrets)
 		return nil, err
 	}
@@ -90,13 +105,16 @@ func (s *Service) RedeemRequest(ctx context.Context, ag *store.Agent, reqID, cli
 	return secrets, nil
 }
 
-func (s *Service) fetchApprovedSecrets(ctx context.Context, secretRefs []string) (map[string]string, error) {
+func (s *Service) fetchApprovedSecrets(ctx context.Context, secretRefs []string) (map[string]string, map[string]int64, error) {
+	if p, ok := s.provider.(*local.Provider); ok {
+		return p.FetchVersioned(ctx, secretRefs)
+	}
 	byNamespace := make(map[string][]string)
 	nsOrder := make([]string, 0)
 	for _, ref := range secretRefs {
 		ns, key, err := provider.ParseSecretRef(ref)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if _, exists := byNamespace[ns]; !exists {
 			nsOrder = append(nsOrder, ns)
@@ -109,17 +127,19 @@ func (s *Service) fetchApprovedSecrets(ctx context.Context, secretRefs []string)
 		keys := byNamespace[ns]
 		fetched, err := s.provider.FetchSecrets(ctx, ns, keys)
 		if err != nil {
-			return nil, fmt.Errorf("fetch namespace %q: %w", ns, err)
+			clear(result)
+			return nil, nil, fmt.Errorf("fetch namespace %q: %w", ns, err)
 		}
 		for _, k := range keys {
 			val, ok := fetched[k]
 			if !ok {
-				return nil, fmt.Errorf("%w: %s", provider.ErrSecretNotFound, provider.FormatSecretRef(ns, k))
+				clear(result)
+				return nil, nil, fmt.Errorf("%w: %s", provider.ErrSecretNotFound, provider.FormatSecretRef(ns, k))
 			}
 			result[provider.FormatSecretRef(ns, k)] = val
 		}
 	}
-	return result, nil
+	return result, nil, nil
 }
 
 func (s *Service) finalizeRedemption(
@@ -128,6 +148,7 @@ func (s *Service) finalizeRedemption(
 	g *store.Grant,
 	ag *store.Agent,
 	clientIP string,
+	versions map[string]int64,
 ) error {
 	return s.store.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
 		// Recheck expiration and revocation after the provider call. Commit the
@@ -150,6 +171,13 @@ func (s *Service) finalizeRedemption(
 		}
 
 		cmdOrAction := formatCommandOrAction(string(ar.Mode), ar.Command, derefString(ar.Action))
+		metadata := map[string]any{
+			"agent_id": ag.ID, "agent_name": ag.Name, "grant_mode": string(g.Mode),
+		}
+		if len(versions) > 0 {
+			metadata["local_versions"] = versions
+			metadata["provider_type"] = "local"
+		}
 		if _, err := tx.CreateAuditEvent(ctx, store.CreateAuditEventParams{
 			ID:              uuid.NewString(),
 			EventType:       AuditEventGrantRedeemed,
@@ -161,15 +189,51 @@ func (s *Service) finalizeRedemption(
 			CommandOrAction: &cmdOrAction,
 			Reason:          ar.Reason,
 			ClientIP:        &clientIP,
-			Metadata: map[string]any{
-				"agent_id":   ag.ID,
-				"agent_name": ag.Name,
-				"grant_mode": string(g.Mode),
-			},
-			CreatedAt: now,
+			Metadata:        metadata,
+			CreatedAt:       now,
 		}); err != nil {
 			return err
 		}
 		return nil
 	})
+}
+
+func (s *Service) auditLocalRedemptionFailure(ctx context.Context, ar *store.AccessRequest, ag *store.Agent, clientIP string, failure error) error {
+	if !s.LocalSecretsEnabled() {
+		return nil
+	}
+	result := "provider_failed"
+	switch {
+	case errors.Is(failure, provider.ErrSecretNotFound):
+		result = "not_found"
+	case errors.Is(failure, local.ErrCorrupt):
+		result = "corrupt"
+	case errors.Is(failure, local.ErrLocked):
+		result = "locked"
+	case errors.Is(failure, local.ErrAuditUnavailable):
+		result = "audit_unavailable"
+	case errors.Is(failure, ErrGrantNotRedeemable):
+		result = "conflict"
+	}
+	var refs []string
+	var requestID, grantID *string
+	if ar != nil {
+		requestID = &ar.ID
+		grantID = ar.MatchedGrantID
+		for _, ref := range ar.SecretRefs {
+			if local.SafeRef(ref) {
+				refs = append(refs, ref)
+			}
+		}
+	}
+	actor := normalizeLocalActor(local.Actor{ClientIP: clientIP, Source: "api"})
+	_, err := s.store.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+		ID: uuid.NewString(), EventType: "secret.redemption_failed", ActorType: store.AuditActorTypeAgent,
+		ActorID: ag.ID, RequestID: requestID, GrantID: grantID, SecretRefs: refs, ClientIP: &actor.ClientIP,
+		Metadata: map[string]any{"source": actor.Source, "result": result}, CreatedAt: s.clock.Now().UTC(),
+	})
+	if err != nil {
+		return local.ErrAuditUnavailable
+	}
+	return nil
 }

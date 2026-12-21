@@ -1,0 +1,24 @@
+services:
+  goatwarden:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: goatwarden:local
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    ports:
+      - "127.0.0.1:${GOATWARDEN_LOCAL_PORT:-8080}:8080"
+    environment:
+      GOATWARDEN_LOCAL_KEY: ${GOATWARDEN_LOCAL_KEY:?set the independent local encryption key}
+      GOATWARDEN_APPROVER_TOKEN: ${GOATWARDEN_APPROVER_TOKEN:?set the Approver token}
+      GOATWARDEN_SESSION_SECRET: ${GOATWARDEN_SESSION_SECRET:?set the Web session secret}
+    volumes:
+      - ${GOATWARDEN_CONFIG:-./deploy/goatwarden.local.docker.yaml}:/etc/goatwarden/goatwarden.yaml:ro
+      - goatwarden_local_data:/data
+
+volumes:
+  goatwarden_local_data:

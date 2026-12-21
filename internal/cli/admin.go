@@ -46,6 +46,8 @@ func newAdminCmd() *cobra.Command {
 
 	adminCmd.AddCommand(newAdminAgentsCmd(&conn))
 	adminCmd.AddCommand(newAdminLeasesCmd(&conn))
+	adminCmd.AddCommand(newAdminSecretsCmd(&conn))
+	adminCmd.AddCommand(newAdminAuditCmd(&conn))
 	return adminCmd
 }
 

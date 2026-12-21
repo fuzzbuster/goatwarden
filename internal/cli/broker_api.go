@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-resty/resty/v2"
 	"github.com/spf13/cobra"
+
+	"github.com/goatwarden/goatwarden/internal/provider/local"
 )
 
 const (
@@ -658,4 +661,95 @@ func formatPollWait(d time.Duration) string {
 		return fmt.Sprintf("%ds", int(d/time.Second))
 	}
 	return d.String()
+}
+
+type adminSecretsPayload struct {
+	Secrets []local.Metadata `json:"secrets"`
+}
+
+func (a *brokerAPI) ListAdminSecrets(ctx context.Context, namespace, query string) ([]local.Metadata, error) {
+	var result adminSecretsPayload
+	err := a.adminSecretRequest(ctx, http.MethodGet, "/v1/admin/secrets", url.Values{"namespace": {namespace}, "q": {query}}, nil, &result)
+	if err != nil {
+		return nil, err
+	}
+	if result.Secrets == nil {
+		result.Secrets = []local.Metadata{}
+	}
+	return result.Secrets, nil
+}
+
+func (a *brokerAPI) GetAdminSecret(ctx context.Context, ref string) (*local.Metadata, error) {
+	var result local.Metadata
+	if err := a.adminSecretRequest(ctx, http.MethodGet, "/v1/admin/secrets/item", url.Values{"ref": {ref}}, nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (a *brokerAPI) SetAdminSecret(ctx context.Context, entry local.Entry) (*local.Result, error) {
+	var result local.Result
+	if err := a.adminSecretRequest(ctx, http.MethodPut, "/v1/admin/secrets/item", nil, entry, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (a *brokerAPI) DeleteAdminSecret(ctx context.Context, ref string, expectedVersion int64) (*local.Result, error) {
+	var result local.Result
+	query := url.Values{"ref": {ref}, "expected_version": {strconv.FormatInt(expectedVersion, 10)}}
+	if err := a.adminSecretRequest(ctx, http.MethodDelete, "/v1/admin/secrets/item", query, nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (a *brokerAPI) RevealAdminSecret(ctx context.Context, ref, purpose string) (*local.RevealResult, error) {
+	var result local.RevealResult
+	body := struct {
+		SecretRef string `json:"secret_ref"`
+		Purpose   string `json:"purpose"`
+	}{SecretRef: ref, Purpose: purpose}
+	if err := a.adminSecretRequest(ctx, http.MethodPost, "/v1/admin/secrets/reveal", nil, body, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (a *brokerAPI) ImportAdminSecrets(ctx context.Context, entries []local.Entry, dryRun bool) (*local.BatchResult, error) {
+	var result local.BatchResult
+	body := struct {
+		Entries []local.Entry `json:"entries"`
+		DryRun  bool          `json:"dry_run"`
+	}{Entries: entries, DryRun: dryRun}
+	if err := a.adminSecretRequest(ctx, http.MethodPost, "/v1/admin/secrets/import", nil, body, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+func (a *brokerAPI) adminSecretRequest(ctx context.Context, method, path string, query url.Values, body, result any) error {
+	req := a.http.R().SetContext(ctx)
+	if query != nil {
+		req.SetQueryParamsFromValues(query)
+	}
+	if body != nil {
+		req.SetBody(body)
+	}
+	resp, err := req.Execute(method, path)
+	if err != nil {
+		// Transport errors can contain request/response plaintext.
+		return errors.New("secret management request failed")
+	}
+	defer clear(resp.Body())
+	if resp.StatusCode() != http.StatusOK && resp.StatusCode() != http.StatusCreated {
+		if resp.StatusCode() == http.StatusServiceUnavailable {
+			return errors.New("broker returned HTTP 503; audit or storage is unavailable and a change may have committed")
+		}
+		return fmt.Errorf("secret management request rejected (HTTP %d)", resp.StatusCode())
+	}
+	if err := json.Unmarshal(resp.Body(), result); err != nil {
+		return errors.New("broker returned an invalid secret management response")
+	}
+	return nil
 }

@@ -387,3 +387,59 @@ th {
   padding: 2.25rem 1rem;
   color: var(--muted);
 }
+
+.secret-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.secret-actions form {
+  margin: 0;
+}
+
+.secret-heading {
+  margin: 0 0 0.75rem;
+  font-size: 1.1rem;
+}
+
+.secret-reference {
+  overflow-wrap: anywhere;
+}
+
+.secret-confirm {
+  display: flex !important;
+  gap: 0.6rem;
+  align-items: baseline;
+  color: var(--text) !important;
+}
+
+input[type="file"] {
+  width: 100%;
+  font-size: 0.9rem;
+  padding: 0.5rem 0;
+}
+
+input[type="file"]::file-selector-button {
+  margin-right: 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+  background: var(--surface-alt);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.btn:disabled { opacity: 0.65; cursor: wait; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+::selection { background: var(--accent); color: var(--surface-alt); }
+input, textarea { caret-color: var(--accent); }
+.mono { font-variant-numeric: tabular-nums; }
+
+@media (max-width: 640px) {
+  .card { padding: 1rem; }
+  .topbar { padding: 0.75rem 1rem; }
+  .approver-meta { flex-wrap: wrap; }
+  .container { padding-right: 1rem; padding-left: 1rem; }
+}

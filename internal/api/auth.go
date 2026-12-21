@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	ctxKeyApproverID = "goatwarden.approver_id"
-	ctxKeyAgent      = "goatwarden.agent"
+	ctxKeyApproverID     = "goatwarden.approver_id"
+	ctxKeyApproverSource = "goatwarden.approver_source"
+	ctxKeyAgent          = "goatwarden.agent"
 )
 
 // ApproverSessionAuthenticator validates an Approver Web session cookie (and
@@ -32,28 +33,34 @@ func (s *Server) requireApprover(next echo.HandlerFunc) echo.HandlerFunc {
 		if authHeader != "" {
 			token, ok := extractBearerToken(authHeader)
 			if !ok {
-				return writeError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+				return s.rejectApprover(c, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token", "unauthorized")
 			}
 			matchedID, ok := s.svc.AuthenticateApprover(token)
 			if !ok {
-				return writeError(c, http.StatusUnauthorized, "unauthorized", "invalid approver token")
+				return s.rejectApprover(c, http.StatusUnauthorized, "unauthorized", "invalid approver token", "unauthorized")
 			}
 			c.Set(ctxKeyApproverID, matchedID)
+			c.Set(ctxKeyApproverSource, "api")
 			return next(c)
 		}
 
 		if s.sessionAuth != nil {
 			matchedID, ok, err := s.sessionAuth(c)
 			if err != nil {
+				if isAdminSecretsPath(c.Request().URL.Path) {
+					c.Set(ctxKeyApproverSource, "web")
+					return s.rejectApprover(c, http.StatusForbidden, "forbidden", "invalid or missing csrf token", "csrf")
+				}
 				return writeError(c, http.StatusForbidden, "forbidden", err.Error())
 			}
 			if ok {
 				c.Set(ctxKeyApproverID, matchedID)
+				c.Set(ctxKeyApproverSource, "web")
 				return next(c)
 			}
 		}
 
-		return writeError(c, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+		return s.rejectApprover(c, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token", "unauthorized")
 	}
 }
 

@@ -2,10 +2,12 @@ package config
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -73,11 +75,17 @@ type ApproverConfig struct {
 
 type ProviderConfig struct {
 	Type       string                     `yaml:"type"`
+	Local      LocalConfig                `yaml:"local"`
 	Infisical  InfisicalConfig            `yaml:"infisical"`
 	Bitwarden  BitwardenConfig            `yaml:"bitwarden"`
 	Namespaces map[string]NamespaceConfig `yaml:"namespaces"`
 	// Static holds optional namespace -> key -> value secrets for local development/testing.
 	Static map[string]map[string]string `yaml:"static"`
+}
+
+type LocalConfig struct {
+	Path string `yaml:"path"`
+	Key  string `yaml:"key"`
 }
 
 type InfisicalConfig struct {
@@ -221,6 +229,9 @@ func Parse(data []byte) (*Config, error) {
 
 func (c *Config) resolveSecretRefs() error {
 	var err error
+	if c.Provider.Local.Key, err = resolveSecretValue(c.Provider.Local.Key, "provider.local.key"); err != nil {
+		return err
+	}
 	if c.Web.SessionSecret, err = resolveSecretValue(c.Web.SessionSecret, "web.session_secret"); err != nil {
 		return err
 	}
@@ -589,6 +600,27 @@ func (c *Config) validateProvider() error {
 	switch strings.ToLower(strings.TrimSpace(c.Provider.Type)) {
 	case "", "memory":
 		return nil
+	case "local":
+		key, err := hex.DecodeString(c.Provider.Local.Key)
+		defer clear(key)
+		if err != nil || len(key) != 32 {
+			return fmt.Errorf("provider.local.key must be 64 hexadecimal characters")
+		}
+		if err := ValidateLocalPaths(c.Database.Path, c.Provider.Local.Path); err != nil {
+			return err
+		}
+		if len(c.Provider.Namespaces) == 0 {
+			return fmt.Errorf("provider.namespaces must define at least one namespace for local provider")
+		}
+		for name, ns := range c.Provider.Namespaces {
+			if err := provider.ValidateNamespaceName(name); err != nil {
+				return fmt.Errorf("invalid local namespace name")
+			}
+			if hasInfisicalNamespaceFields(ns) || hasBitwardenNamespaceFields(ns) {
+				return fmt.Errorf("local namespaces do not accept external location fields")
+			}
+		}
+		return nil
 	case "infisical":
 		if err := validateHTTPURL(c.Provider.Infisical.BaseURL, "provider.infisical.base_url"); err != nil {
 			return err
@@ -625,6 +657,52 @@ func (c *Config) validateProvider() error {
 	default:
 		return fmt.Errorf("unsupported provider.type %q", c.Provider.Type)
 	}
+}
+
+// ValidateLocalPaths prevents the independent secret database from aliasing the Broker database.
+func ValidateLocalPaths(brokerPath, localPath string) error {
+	if strings.TrimSpace(localPath) == "" || strings.Contains(localPath, ":") || strings.Contains(localPath, "?") {
+		return fmt.Errorf("provider.local.path must be a filesystem path")
+	}
+	if brokerPath == "" {
+		brokerPath = "goatwarden.db"
+	}
+	first, err := canonicalDatabasePath(brokerPath)
+	if err != nil {
+		return fmt.Errorf("cannot resolve database path")
+	}
+	second, err := canonicalDatabasePath(localPath)
+	if err != nil {
+		return fmt.Errorf("cannot resolve local database path")
+	}
+	if first == second {
+		return fmt.Errorf("provider.local.path must differ from database.path")
+	}
+	if a, err := os.Stat(first); err == nil {
+		if b, err := os.Stat(second); err == nil && os.SameFile(a, b) {
+			return fmt.Errorf("provider.local.path must differ from database.path")
+		}
+	}
+	return nil
+}
+
+func canonicalDatabasePath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	parent := filepath.Dir(abs)
+	if parent == abs {
+		return abs, nil
+	}
+	resolved, err := canonicalDatabasePath(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolved, filepath.Base(abs)), nil
 }
 
 func hasBitwardenNamespaceFields(ns NamespaceConfig) bool {

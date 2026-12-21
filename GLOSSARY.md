@@ -13,7 +13,7 @@ An authenticated non-human or CLI caller (such as an AI coding agent, automation
 _Avoid_: Client, caller, bot, service account
 
 **Secret Provider**:
-An upstream secret storage system (such as Infisical OSS or Bitwarden / Vaultwarden / NodeWarden) that only the Broker can talk to directly.
+A secret storage system that the Broker accesses through its provider interface. It can be external, such as Infisical OSS or Bitwarden / Vaultwarden / NodeWarden, or the built-in local provider with isolated encrypted storage. Agents access only the Broker.
 _Avoid_: Vault, secret store, upstream
 
 **Namespace**:
@@ -49,5 +49,5 @@ An immutable record capturing every lifecycle action around secret access (reque
 _Avoid_: Log entry, access history
 
 **TOTP**:
-A time-based one-time password (RFC 6238) computed from a shared authenticator key held on a Bitwarden Login cipher. When a namespace maps `field: "totp"`, the Broker generates the current code just-in-time at Grant redemption inside the E2EE provider and returns only that code. The authenticator key is never stored, logged, audited, or returned, and the code is intended for immediate use.
+A time-based one-time password (RFC 6238) computed from a shared authenticator key held on a Bitwarden Login cipher or encrypted local entry. The provider generates the current code just-in-time at Grant redemption and returns only that code. Local storage persists the key only as authenticated ciphertext. Plaintext keys never enter the approval database, logs, Audit Events, or reveal responses. The code is intended for immediate use.
 _Avoid_: OTP seed, 2FA code, authenticator secret

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/goatwarden/goatwarden/internal/broker"
+	"github.com/goatwarden/goatwarden/internal/provider/local"
 	"github.com/labstack/echo/v4"
 )
 
@@ -37,8 +38,11 @@ type completeAccessRequestBody struct {
 
 func (s *Server) handleListSecrets(c echo.Context) error {
 	ag := agentFromContext(c)
-	items, err := s.svc.ListSecrets(c.Request().Context(), ag)
+	items, err := s.svc.ListSecrets(c.Request().Context(), ag, c.RealIP())
 	if err != nil {
+		if errors.Is(err, local.ErrAuditUnavailable) {
+			return writeError(c, http.StatusServiceUnavailable, "audit_unavailable", "local secret audit unavailable")
+		}
 		if errors.Is(err, broker.ErrProviderFailed) {
 			return writeError(c, http.StatusBadGateway, "provider_error", "failed to list secrets from secret provider")
 		}
@@ -116,28 +120,31 @@ func (s *Server) handleGetRequest(c echo.Context) error {
 }
 
 func (s *Server) handleRedeemRequest(c echo.Context) error {
+	c.Response().Header().Set("Cache-Control", "no-store")
+	c.Response().Header().Set("Pragma", "no-cache")
 	ag := agentFromContext(c)
 	reqID := c.Param("id")
 
 	secrets, err := s.svc.RedeemRequest(c.Request().Context(), ag, reqID, c.RealIP())
 	if err != nil {
 		switch {
+		case errors.Is(err, local.ErrAuditUnavailable):
+			return writeError(c, http.StatusServiceUnavailable, "audit_unavailable", "local secret audit unavailable")
 		case errors.Is(err, broker.ErrInvalidInput):
-			return writeError(c, http.StatusBadRequest, "invalid_request", err.Error())
+			return writeError(c, http.StatusBadRequest, "invalid_request", "invalid access request")
 		case errors.Is(err, broker.ErrNotFound):
 			return writeError(c, http.StatusNotFound, "not_found", "access request not found")
 		case errors.Is(err, broker.ErrGrantNotRedeemable):
-			return writeError(c, http.StatusConflict, "grant_not_redeemable", err.Error())
+			return writeError(c, http.StatusConflict, "grant_not_redeemable", "grant is not redeemable")
 		case errors.Is(err, broker.ErrProviderFailed):
 			return writeError(c, http.StatusBadGateway, "provider_error", "failed to fetch secrets from secret provider")
 		default:
-			s.logger.Error("redeem access request failed", "request_id", reqID, "error", err)
+			s.logger.Error("redeem access request failed", "request_id", reqID)
 			return writeError(c, http.StatusInternalServerError, "internal_error", "failed to finalize grant redemption")
 		}
 	}
 	defer clear(secrets)
 
-	c.Response().Header().Set("Cache-Control", "no-store")
 	return c.JSON(http.StatusOK, redeemResponse{Secrets: secrets})
 }
 

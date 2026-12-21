@@ -74,3 +74,21 @@ Open an idle agent pane (e.g. Codex in `/tmp`) inside Herdr, inspect its pane ID
 Each run uses a new Compose project and private `e2e/.tmp/run.*` directory; it does not reset earlier runs. With `--keep`, follow the printed commands to stop the webhook and tear down that exact Compose project, then remove its run directory (it contains test credentials).
 
 To run multiple stacks at the same time, set distinct `E2E_INFISICAL_PORT`, `E2E_BROKER_PORT`, and `E2E_WEBHOOK_PORT` values. The defaults are `18080`, `18081`, and `18082`.
+
+## Local encrypted provider
+
+Run the production binary against isolated local SQLite databases without Docker or an external provider. The script verifies management, incremental import, CAS, TOTP with an independent calculation, Agent redemption, restart recovery, wrong-key rejection, audit integrity, and plaintext absence in persistent files.
+
+```sh
+CGO_ENABLED=0 go build -o /tmp/goatwarden-local ./cmd/goatwarden
+python3 e2e/local_provider_e2e.py --binary /tmp/goatwarden-local
+```
+
+Use `--keep` to leave the test Broker running for browser inspection. The printed artifact directory contains a private `connection.json`, a process ID, configuration, logs, and an acceptance receipt bound to the source and binary SHA. Stop that exact process after inspection. All entries and credentials are synthetic.
+
+Run the HTMX flow against that retained test Broker. It checks login, navigation, creation, metadata-only editing, reveal/copy feedback, replacement, version conflict, search, incremental import, TOTP, deletion, audit filtering, and mobile layout. It saves screenshots and closes its browser session.
+
+```sh
+python3 e2e/local_provider_e2e.py --binary /tmp/goatwarden-local --keep
+python3 e2e/local_browser_e2e.py --connection /path/from/first/run/connection.json
+```

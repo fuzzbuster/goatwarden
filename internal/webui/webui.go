@@ -15,10 +15,10 @@ import (
 )
 
 const (
-	defaultSessionTTL             = 12 * time.Hour
-	defaultLoginRateLimitPerMin   = 20
-	defaultLoginRateLimitBurst    = 10
-	defaultWebSSEKeepalive        = 15 * time.Second
+	defaultSessionTTL           = 12 * time.Hour
+	defaultLoginRateLimitPerMin = 20
+	defaultLoginRateLimitBurst  = 10
+	defaultWebSSEKeepalive      = 15 * time.Second
 )
 
 // Options configures the embedded HTMX Web UI mounted on a Goatwarden Broker.
@@ -79,7 +79,7 @@ func Register(srv *api.Server, opts Options) error {
 		return err
 	}
 
-	pages, partials, err := parseTemplates()
+	pages, partials, err := parseTemplates(srv.Service().LocalSecretsEnabled())
 	if err != nil {
 		return err
 	}
@@ -116,8 +116,8 @@ func Register(srv *api.Server, opts Options) error {
 	return nil
 }
 
-func parseTemplates() (map[string]*template.Template, map[string]*template.Template, error) {
-	funcMap := template.FuncMap{}
+func parseTemplates(localEnabled bool) (map[string]*template.Template, map[string]*template.Template, error) {
+	funcMap := template.FuncMap{"localSecretsEnabled": func() bool { return localEnabled }}
 
 	pageFiles := map[string][]string{
 		"login":           {"templates/layout.html", "templates/login.html"},
@@ -125,6 +125,11 @@ func parseTemplates() (map[string]*template.Template, map[string]*template.Templ
 		"approval_detail": {"templates/layout.html", "templates/approval_detail.html", "templates/approval_decision_partial.html"},
 		"leases":          {"templates/layout.html", "templates/leases.html"},
 		"audit":           {"templates/layout.html", "templates/audit.html", "templates/audit_table_partial.html"},
+		"secrets":         {"templates/layout.html", "templates/secrets.html", "templates/secrets_list_partial.html"},
+		"secret_edit":     {"templates/layout.html", "templates/secret_edit.html", "templates/secret_feedback_partial.html"},
+		"secret_delete":   {"templates/layout.html", "templates/secret_delete.html", "templates/secret_feedback_partial.html"},
+		"secret_import":   {"templates/layout.html", "templates/secret_import.html", "templates/secret_import_partial.html"},
+		"secret_reveal":   {"templates/layout.html", "templates/secret_reveal.html"},
 	}
 
 	pages := make(map[string]*template.Template, len(pageFiles))
@@ -140,6 +145,9 @@ func parseTemplates() (map[string]*template.Template, map[string]*template.Templ
 		"approvals_list_partial":    {"templates/approvals_list_partial.html"},
 		"approval_decision_partial": {"templates/approval_decision_partial.html"},
 		"audit_table_partial":       {"templates/audit_table_partial.html"},
+		"secrets_list_partial":      {"templates/secrets_list_partial.html"},
+		"secret_feedback_partial":   {"templates/secret_feedback_partial.html"},
+		"secret_import_partial":     {"templates/secret_import_partial.html"},
 	}
 	partials := make(map[string]*template.Template, len(partialFiles))
 	for name, files := range partialFiles {
@@ -153,8 +161,10 @@ func parseTemplates() (map[string]*template.Template, map[string]*template.Templ
 }
 
 func (u *UI) registerRoutes(e *echo.Echo) {
+	e.Use(u.secretCachePolicy)
 	e.GET("/static/htmx.min.js", u.serveStaticAsset("static/htmx.min.js", "application/javascript; charset=utf-8"))
 	e.GET("/static/style.css", u.serveStaticAsset("static/style.css", "text/css; charset=utf-8"))
+	e.GET("/static/secrets.js", u.serveStaticAsset("static/secrets.js", "application/javascript; charset=utf-8"))
 
 	e.GET("/", u.handleRoot)
 	e.GET("/login", u.handleLoginPage)
@@ -170,6 +180,18 @@ func (u *UI) registerRoutes(e *echo.Echo) {
 	authed.GET("/leases", u.handleLeasesList)
 	authed.POST("/leases/:id/revoke", u.handleLeaseRevoke, u.requireCSRF)
 	authed.GET("/audit", u.handleAuditView)
+
+	secrets := e.Group("/secrets", u.requireSecretResponse, u.requireWebSession, u.requireLocalSecrets)
+	secrets.GET("", u.handleSecretsList)
+	secrets.GET("/new", u.handleSecretNew)
+	secrets.GET("/edit", u.handleSecretEdit)
+	secrets.POST("/save", u.handleSecretSave, u.requireCSRF)
+	secrets.GET("/delete", u.handleSecretDeletePage)
+	secrets.POST("/delete", u.handleSecretDelete, u.requireCSRF)
+	secrets.POST("/reveal", u.handleSecretReveal, u.requireCSRF)
+	secrets.GET("/import", u.handleSecretImportPage)
+	secrets.POST("/import/preview", u.handleSecretImportPreview, u.requireCSRF)
+	secrets.POST("/import", u.handleSecretImport, u.requireCSRF)
 }
 
 func (u *UI) renderPage(c echo.Context, status int, name string, data any) error {

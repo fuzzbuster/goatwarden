@@ -2,6 +2,8 @@
 
 This guide deploys the **Goatwarden Broker**, **Infisical OSS** (Secret Provider), and **Caddy** (automatic HTTPS) using Docker Compose with strict internal-network isolation.
 
+For a deployment without an external Secret Provider, use the [encrypted local provider guide](local-provider.md) and `docker-compose.local.yml`. That bundle starts only the Broker and stores authenticated ciphertext in a separate SQLite database.
+
 ## Architecture & Isolation
 
 - **Single external ingress**: Only `caddy` publishes ports `80` and `443`.

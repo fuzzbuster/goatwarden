@@ -1,4 +1,5 @@
-package bitwarden
+// Package totp parses authenticator keys and generates RFC 6238 codes.
+package totp
 
 import (
 	"crypto"
@@ -18,28 +19,25 @@ import (
 )
 
 const (
-	defaultTOTPPeriod = 30
-	defaultTOTPDigits = 6
+	defaultPeriod = 30
+	defaultDigits = 6
 )
 
-// totpParams is the provider-internal, parsed TOTP configuration. The raw
-// secret bytes never leave the bitwarden package and are cleared by the caller
-// immediately after a code is generated.
-type totpParams struct {
+// Params holds a parsed authenticator key and its TOTP configuration. Call Clear
+// after its last use. Copies of Params share the decoded key bytes.
+type Params struct {
 	secret []byte
 	hash   crypto.Hash
 	digits int
 	period int64
 }
 
-// parseTOTPSecret decodes a Bitwarden authenticator key. Bitwarden stores either
-// a full otpauth://totp URI or a bare base32 secret, optionally followed by
-// ?period/digits/algorithm overrides. Steam encoders are rejected rather than
-// partially supported.
-func parseTOTPSecret(raw string) (totpParams, error) {
+// Parse accepts an otpauth://totp URI or a bare Base32 authenticator key, with
+// optional period, digits, and algorithm query parameters.
+func Parse(raw string) (Params, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return totpParams{}, errors.New("empty totp secret")
+		return Params{}, errors.New("empty totp secret")
 	}
 	secret, query, _ := strings.Cut(raw, "?")
 	scheme, _, hasScheme := strings.Cut(raw, "://")
@@ -47,48 +45,78 @@ func parseTOTPSecret(raw string) (totpParams, error) {
 	if isURI {
 		u, err := url.Parse(raw)
 		if err != nil {
-			return totpParams{}, errors.New("invalid otpauth uri")
+			return Params{}, errors.New("invalid otpauth uri")
 		}
 		if !strings.EqualFold(u.Host, "totp") {
-			return totpParams{}, errors.New("unsupported otpauth type")
+			return Params{}, errors.New("unsupported otpauth type")
 		}
 		query = u.RawQuery
 	}
 
 	q, err := url.ParseQuery(query)
 	if err != nil {
-		return totpParams{}, errors.New("invalid totp query")
+		return Params{}, errors.New("invalid totp query")
 	}
 	if isURI {
 		secret = q.Get("secret")
 	}
 	if strings.EqualFold(q.Get("encoder"), "steam") {
-		return totpParams{}, errors.New("steam totp encoder is not supported")
+		return Params{}, errors.New("steam totp encoder is not supported")
 	}
 
-	alg, err := parseTOTPAlgorithm(q.Get("algorithm"))
+	alg, err := parseAlgorithm(q.Get("algorithm"))
 	if err != nil {
-		return totpParams{}, err
+		return Params{}, err
 	}
-	digits := defaultTOTPDigits
+	digits := defaultDigits
 	if d := strings.TrimSpace(q.Get("digits")); d != "" {
 		digits, err = strconv.Atoi(d)
 		if err != nil || digits < 6 || digits > 8 {
-			return totpParams{}, errors.New("totp digits must be between 6 and 8")
+			return Params{}, errors.New("totp digits must be between 6 and 8")
 		}
 	}
-	period := int64(defaultTOTPPeriod)
+	period := int64(defaultPeriod)
 	if p := strings.TrimSpace(q.Get("period")); p != "" {
 		period, err = strconv.ParseInt(p, 10, 64)
 		if err != nil || period <= 0 {
-			return totpParams{}, errors.New("totp period must be a positive integer")
+			return Params{}, errors.New("totp period must be a positive integer")
 		}
 	}
 	key, err := decodeBase32(secret)
 	if err != nil {
-		return totpParams{}, err
+		return Params{}, err
 	}
-	return totpParams{secret: key, hash: alg, digits: digits, period: period}, nil
+	return Params{secret: key, hash: alg, digits: digits, period: period}, nil
+}
+
+// Clear overwrites the decoded authenticator key and resets the configuration.
+func (p *Params) Clear() {
+	clear(p.secret)
+	*p = Params{}
+}
+
+// ValidUntil returns the exclusive end of the code's period. It returns zero
+// for empty parameters, times before the Unix epoch, or an overflowing boundary.
+func (p Params) ValidUntil(now time.Time) time.Time {
+	seconds := now.Unix()
+	if len(p.secret) == 0 || p.period <= 0 || seconds < 0 {
+		return time.Time{}
+	}
+	until := seconds + p.period - seconds%p.period
+	if until <= seconds {
+		return time.Time{}
+	}
+	return time.Unix(until, 0).UTC()
+}
+
+// Validate checks an authenticator key without retaining its decoded bytes.
+func Validate(raw string) error {
+	p, err := Parse(raw)
+	if err != nil {
+		return err
+	}
+	p.Clear()
+	return nil
 }
 
 func decodeBase32(s string) ([]byte, error) {
@@ -108,7 +136,7 @@ func decodeBase32(s string) ([]byte, error) {
 	return decoded, nil
 }
 
-func parseTOTPAlgorithm(raw string) (crypto.Hash, error) {
+func parseAlgorithm(raw string) (crypto.Hash, error) {
 	switch strings.ToUpper(strings.TrimSpace(raw)) {
 	case "", "SHA1", "SHA-1":
 		return crypto.SHA1, nil
@@ -121,7 +149,7 @@ func parseTOTPAlgorithm(raw string) (crypto.Hash, error) {
 	}
 }
 
-func totpHashFunc(h crypto.Hash) (func() hash.Hash, error) {
+func hashFunc(h crypto.Hash) (func() hash.Hash, error) {
 	switch h {
 	case crypto.SHA1:
 		return sha1.New, nil
@@ -130,13 +158,12 @@ func totpHashFunc(h crypto.Hash) (func() hash.Hash, error) {
 	case crypto.SHA512:
 		return sha512.New, nil
 	default:
-		return nil, fmt.Errorf("unsupported totp hash %d", h)
+		return nil, errors.New("unsupported totp hash")
 	}
 }
 
-// generateTOTP computes the RFC 6238 time-based one-time password for the given
-// instant. It is pure: the same params and time always yield the same code.
-func generateTOTP(p totpParams, now time.Time) (string, error) {
+// Generate computes the RFC 6238 code for the given instant.
+func Generate(p Params, now time.Time) (string, error) {
 	if len(p.secret) == 0 {
 		return "", errors.New("totp secret is empty")
 	}
@@ -144,9 +171,12 @@ func generateTOTP(p totpParams, now time.Time) (string, error) {
 		return "", errors.New("totp period must be positive")
 	}
 	if p.digits < 6 || p.digits > 8 {
-		return "", fmt.Errorf("unsupported totp digits %d", p.digits)
+		return "", errors.New("unsupported totp digits")
 	}
-	newHash, err := totpHashFunc(p.hash)
+	if now.Unix() < 0 {
+		return "", errors.New("totp time must not be before unix epoch")
+	}
+	newHash, err := hashFunc(p.hash)
 	if err != nil {
 		return "", err
 	}
@@ -158,6 +188,7 @@ func generateTOTP(p totpParams, now time.Time) (string, error) {
 	mac := hmac.New(newHash, p.secret)
 	mac.Write(counterBuf[:])
 	sum := mac.Sum(nil)
+	defer clear(sum)
 
 	offset := int(sum[len(sum)-1] & 0x0f)
 	value := (int(sum[offset]&0x7f) << 24) |
