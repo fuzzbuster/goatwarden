@@ -49,7 +49,7 @@ type FeishuAppChannel struct {
 	chatIDs           []string
 	openIDs           []string
 	baseURL           string
-	client            *lark.Client
+	client            *larkim.V1
 	logger            *slog.Logger
 }
 
@@ -84,19 +84,28 @@ func NewFeishuAppChannel(opts FeishuAppOptions) (*FeishuAppChannel, error) {
 		logger = slog.Default()
 	}
 
-	clientOpts := []lark.ClientOptionFunc{
-		lark.WithLogLevel(larkcore.LogLevelError),
+	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	config := &larkcore.Config{
+		BaseUrl:          lark.FeishuBaseUrl,
+		AppId:            appID,
+		AppSecret:        appSecret,
+		EnableTokenCache: true,
+		AppType:          larkcore.AppTypeSelfBuilt,
+		LogLevel:         larkcore.LogLevelError,
 	}
-	if baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"); baseURL != "" {
-		clientOpts = append(clientOpts, lark.WithOpenBaseUrl(baseURL))
+	if baseURL != "" {
+		config.BaseUrl = baseURL
 	}
 	if opts.HTTPClient != nil {
-		clientOpts = append(clientOpts, lark.WithHttpClient(opts.HTTPClient))
+		config.HttpClient = opts.HTTPClient
 	} else if opts.Timeout > 0 {
-		clientOpts = append(clientOpts, lark.WithReqTimeout(opts.Timeout))
+		config.ReqTimeout = opts.Timeout
 	}
-
-	client := lark.NewClient(appID, appSecret, clientOpts...)
+	// Initialize the IM service with the SDK defaults for a self-built app.
+	larkcore.NewLogger(config)
+	larkcore.NewCache(config)
+	larkcore.NewSerialization(config)
+	larkcore.NewHttpClient(config)
 
 	return &FeishuAppChannel{
 		appID:             appID,
@@ -106,8 +115,8 @@ func NewFeishuAppChannel(opts FeishuAppOptions) (*FeishuAppChannel, error) {
 		receiveMode:       mode,
 		chatIDs:           chatIDs,
 		openIDs:           openIDs,
-		baseURL:           strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/"),
-		client:            client,
+		baseURL:           baseURL,
+		client:            larkim.New(config),
 		logger:            logger,
 	}, nil
 }
@@ -138,7 +147,7 @@ func (f *FeishuAppChannel) SendApproval(ctx context.Context, prompt ApprovalProm
 				Build()).
 			Build()
 
-		resp, err := f.client.Im.V1.Message.Create(ctx, req)
+		resp, err := f.client.Message.Create(ctx, req)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("feishu send to %s %q: %w", receiveIDType, targetID, err))
 			return
@@ -180,7 +189,7 @@ func (f *FeishuAppChannel) UpdateApproval(ctx context.Context, msg store.Notific
 			Build()).
 		Build()
 
-	resp, err := f.client.Im.V1.Message.Patch(ctx, req)
+	resp, err := f.client.Message.Patch(ctx, req)
 	if err != nil {
 		return fmt.Errorf("feishu patch message %s: %w", msg.MessageID, err)
 	}
