@@ -22,6 +22,9 @@ e2e/.tmp/
 __pycache__/
 *.pyc
 
+# Local agent artifacts
+/.scratch/
+
 # OS / Editor
 .DS_Store
 .idea/
