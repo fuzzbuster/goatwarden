@@ -408,6 +408,10 @@ th {
   overflow-wrap: anywhere;
 }
 
+.secret-field-label {
+  display: none;
+}
+
 .secret-confirm {
   display: flex !important;
   gap: 0.6rem;
@@ -442,4 +446,38 @@ input, textarea { caret-color: var(--accent); }
   .topbar { padding: 0.75rem 1rem; }
   .approver-meta { flex-wrap: wrap; }
   .container { padding-right: 1rem; padding-left: 1rem; }
+
+  .secrets-table-wrap { overflow: visible; }
+  .secrets-table,
+  .secrets-table tbody { display: block; }
+  .secrets-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .secrets-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.65rem 1rem;
+    padding: 1rem 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .secrets-table tbody tr:first-child { padding-top: 0; }
+  .secrets-table tbody tr:last-child { padding-bottom: 0; border-bottom: 0; }
+  .secrets-table td { min-width: 0; padding: 0; border: 0; }
+  .secrets-table .secret-reference,
+  .secrets-table .secret-updated,
+  .secrets-table .secret-row-actions { grid-column: 1 / -1; }
+  .secrets-table .secret-field-label {
+    display: block;
+    margin-bottom: 0.2rem;
+    color: var(--muted);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 0.78rem;
+    font-weight: 400;
+  }
+  .secrets-table .secret-actions .btn { min-width: 44px; min-height: 44px; }
 }

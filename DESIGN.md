@@ -50,6 +50,8 @@ Use the existing system sans-serif stack for controls and prose. Use monospace f
 
 Authenticated pages use the wrapping top bar and a centered container up to 1120px wide. Group related controls and align filters with neighboring pages. On small screens, wrap actions and preserve readable references without horizontal page overflow.
 
+At widths up to 640px, Secrets table rows stack their reference, labeled metadata, and actions. Edit and Delete remain visible without horizontal scrolling and have at least 44px touch targets.
+
 ## Elevation & Depth
 
 Separate sections with existing surface fills and full borders. Keep normal management forms in the page flow. Deletion confirmation names the affected reference before its final action.

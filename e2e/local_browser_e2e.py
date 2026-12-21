@@ -17,6 +17,8 @@ def main():
     connection_path = Path(args.connection).resolve()
     directory = connection_path.parent
     connection = json.loads(connection_path.read_text())
+    binary_receipt = json.loads((directory / "acceptance.json").read_text())
+    source_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     url = connection["url"]
     session = "goatwarden-local-" + secrets.token_hex(5)
     checks = []
@@ -165,12 +167,23 @@ def main():
         browser("set", "viewport", "390", "844")
         snapshot()
         check("document.documentElement.scrollWidth <= window.innerWidth", "mobile page has no horizontal overflow")
+        check("Array.from(document.querySelectorAll('#secret-results a.btn')).every(a => { const r = a.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.right <= innerWidth; })", "mobile Edit and Delete controls are visible without horizontal scrolling")
         browser("screenshot", str(directory / "secrets-mobile.png"), "--full")
+        mobile_edit = "#secret-results tbody tr:first-child a[href^='/secrets/edit']"
+        browser("scrollintoview", mobile_edit)
+        browser("click", mobile_edit)
+        browser("wait", "--fn", "location.pathname === '/secrets/edit'")
+        snapshot()
+        check("document.querySelector('#secret-value').value === ''", "mobile Edit opens metadata without revealing the stored value")
+        check("document.documentElement.scrollWidth <= innerWidth", "mobile edit form stays within viewport")
+        browser("screenshot", str(directory / "secrets-mobile-edit.png"), "--full")
         errors = browser("errors")
         (directory / "browser-errors.json").write_text(json.dumps(errors, indent=2))
         if isinstance(errors, dict) and errors.get("errors"):
             raise AssertionError("browser reports JavaScript errors")
-        receipt = {"status": "passed", "checks": checks, "session": session}
+        receipt = {"status": "passed", "checks": checks, "session": session,
+                   "source_sha": source_sha, "broker_source_sha": binary_receipt["source_sha"],
+                   "binary_sha256": binary_receipt["binary_sha256"]}
         (directory / "browser-acceptance.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps({"status": "passed", "checks": len(checks), "artifacts": str(directory)}))
     except Exception as error:
@@ -178,6 +191,7 @@ def main():
             "status": "failed", "error_type": type(error).__name__,
             "stage": str(error) if isinstance(error, AssertionError) else "unexpected browser exception",
             "passed_checks": checks,
+            "source_sha": source_sha, "broker_source_sha": binary_receipt["source_sha"],
         }, indent=2) + "\n")
         raise
     finally:

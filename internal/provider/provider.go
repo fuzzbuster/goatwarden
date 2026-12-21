@@ -17,8 +17,8 @@ var (
 	ErrSecretNotFound = errors.New("secret not found")
 )
 
-// SecretProvider is the narrow read-only port to an external Secret Provider
-// (such as Infisical OSS or Bitwarden). Operations are scoped to logical Broker Namespaces.
+// SecretProvider is the read-only port to an external or built-in Secret Provider.
+// Operations are scoped to logical Broker Namespaces.
 type SecretProvider interface {
 	// ListSecrets returns available secret key names (metadata only, never values)
 	// within the given Namespace.
