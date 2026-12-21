@@ -1,6 +1,6 @@
 # 自举 Secret Provider
 
-Status: ready-for-agent
+Status: completed
 
 ## 目标
 
@@ -90,7 +90,7 @@ TOTP 保存的是加密后的 authenticator key 或 otpauth 配置。兑换时�
 
 Web、CLI 和现有 Audit API 都可以查询这些事件。Web 的事件类型筛选、摘要和结果展示覆盖完整操作清单。
 
-## Web 使用流程草稿
+## Web 使用流程
 
 模式为 Operate，用户为现有 Approver。复用现有布局、系统字体、导航和表单样式。
 
@@ -102,9 +102,9 @@ Web、CLI 和现有 Audit API 都可以查询这些事件。Web 的事件类型�
 
 最终确认采用启动自动解锁，普通秘密支持管理员主动显示与复制，TOTP 只显示当前验证码与倒计时。导入支持 JSON 和 .env，.env 只导入普通秘密。
 
-## 验收场景草稿
+## 验收场景
 
-以下是待实现的验收目标，并非已运行结果。
+以下列出验收要求。实际执行结果和原始回执见 report.md。
 
 - 不启动外部 provider，Broker 可完成存储、重启、发现、审批和兑换。
 - 密码与 AK/Secret 兑换只返回已授权引用。未授权 Agent 无法调用管理入口。

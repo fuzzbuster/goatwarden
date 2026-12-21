@@ -1,6 +1,6 @@
 # 本地 provider 实现契约
 
-Status: ready-for-agent
+Status: completed
 
 ## 目标
 

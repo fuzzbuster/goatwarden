@@ -86,6 +86,12 @@ python3 e2e/local_provider_e2e.py --binary /tmp/goatwarden-local
 
 Use `--keep` to leave the test Broker running for browser inspection. The printed artifact directory contains a private `connection.json`, a process ID, configuration, logs, and an acceptance receipt bound to the source and binary SHA. Stop that exact process after inspection. All entries and credentials are synthetic.
 
+Clean up only the resources recorded by that run. The helper verifies the Broker's config path and permits only the browser session named by the receipt; it never uses a global browser close.
+
+```sh
+python3 e2e/local_cleanup.py --artifact-dir /path/from/run
+```
+
 Run the HTMX flow against that retained test Broker. It checks login, navigation, creation, metadata-only editing, reveal/copy feedback, replacement, version conflict, search, incremental import, TOTP, deletion, audit filtering, and mobile layout. It saves screenshots and closes its browser session.
 
 ```sh
