@@ -34,7 +34,7 @@ def main():
         return output.get("data", output)
 
     def snapshot():
-        browser("snapshot", "-i")
+        return browser("snapshot", "-i")
 
     def check(expression, name):
         result = browser("eval", expression)
@@ -48,8 +48,15 @@ def main():
         browser("open", url + path)
         snapshot()
 
+    def click_named(role, name):
+        references = snapshot().get("refs", {})
+        matches = [reference for reference, item in references.items() if item.get("role") == role and item.get("name") == name]
+        if len(matches) != 1:
+            raise AssertionError("Expected one " + role + " named " + name)
+        browser("click", "@" + matches[0])
+
     def click_button(name):
-        browser("find", "role", "button", "click", "--name", name, "--exact")
+        click_named("button", name)
 
     def api_item(ref, expected=200):
         request = urllib.request.Request(url + "/v1/admin/secrets/item?" + urllib.parse.urlencode({"ref": ref}),
@@ -69,10 +76,10 @@ def main():
         browser("wait", "--fn", "location.pathname === '/approvals'")
         snapshot()
         check("Array.from(document.querySelectorAll('nav a')).some(a => a.textContent === 'Secrets')", "Secrets navigation available to local-provider Approver")
-        browser("find", "role", "link", "click", "--name", "Secrets", "--exact")
+        click_named("link", "Secrets")
         browser("wait", "--fn", "location.pathname === '/secrets'")
         snapshot()
-        browser("find", "role", "link", "click", "--name", "New Secret", "--exact")
+        click_named("link", "New Secret")
         browser("wait", "--fn", "location.pathname === '/secrets/new'")
         snapshot()
         browser("select", "#new-secret-namespace", "dev")
