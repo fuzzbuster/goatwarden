@@ -14,7 +14,7 @@ import (
 
 	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 // Config holds the declarative YAML configuration for the Goatwarden Broker.

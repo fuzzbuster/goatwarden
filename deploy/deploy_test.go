@@ -19,7 +19,7 @@ import (
 	"github.com/goatwarden/goatwarden/internal/config"
 	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/store/entstore"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 const sampleConfigPath = "goatwarden.example.yaml"
