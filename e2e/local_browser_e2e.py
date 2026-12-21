@@ -53,6 +53,7 @@ def main():
         matches = [reference for reference, item in references.items() if item.get("role") == role and item.get("name") == name]
         if len(matches) != 1:
             raise AssertionError("Expected one " + role + " named " + name)
+        browser("scrollintoview", "@" + matches[0])
         browser("click", "@" + matches[0])
 
     def click_button(name):
@@ -68,8 +69,13 @@ def main():
 
     value = "browser-input-" + secrets.token_hex(16)
     replacement = "browser-replacement-" + secrets.token_hex(16)
-    ref = "dev/BROWSER_PASSWORD"
+    suffix = secrets.token_hex(3).upper()
+    key = "BROWSER_PASSWORD_" + suffix
+    ref = "dev/" + key
+    imported_key = "BROWSER_IMPORTED_" + suffix
+    totp_key = "BROWSER_TOTP_" + suffix
     try:
+        browser("set", "viewport", "1280", "900")
         open_page("/login")
         browser("fill", "#token", connection["token"])
         click_button("Sign In")
@@ -83,7 +89,7 @@ def main():
         browser("wait", "--fn", "location.pathname === '/secrets/new'")
         snapshot()
         browser("select", "#new-secret-namespace", "dev")
-        browser("fill", "#new-secret-key", "BROWSER_PASSWORD")
+        browser("fill", "#new-secret-key", key)
         browser("fill", "#secret-value", value)
         click_button("Create Secret")
         browser("wait", "--fn", "location.pathname === '/secrets/edit'")
@@ -108,35 +114,35 @@ def main():
         browser("fill", "#secret-value", value)
         browser("eval", "document.querySelector('input[name=expected_version]').value = " + json.dumps(str(version - 1)))
         click_button("Save Replacement")
-        browser("wait", "#secret-feedback .alert-error")
+        browser("wait", "--fn", "!!document.querySelector('#secret-feedback .alert-error')")
         snapshot()
         check("document.querySelector('#secret-feedback').textContent.toLowerCase().includes('version') || document.querySelector('#secret-feedback').textContent.toLowerCase().includes('changed')", "stale update displays recoverable conflict")
         check("document.querySelector('#secret-value').value === " + json.dumps(value), "conflict preserves submitted input")
         open_page("/secrets")
-        browser("fill", "#secret-query", "BROWSER_PASSWORD")
+        browser("fill", "#secret-query", key)
         click_button("Search")
-        browser("wait", "--fn", "new URLSearchParams(location.search).get('q') === 'BROWSER_PASSWORD'")
+        browser("wait", "--fn", "new URLSearchParams(location.search).get('q') === " + json.dumps(key))
         snapshot()
-        check("document.querySelector('#secret-results').textContent.includes('BROWSER_PASSWORD')", "HTMX search finds requested reference")
+        check("document.querySelector('#secret-results').textContent.includes(" + json.dumps(key) + ")", "HTMX search finds requested reference")
 
-        import_file = directory / "browser-import.json"
+        import_file = directory / ("browser-import-" + suffix + ".json")
         import_file.write_text(json.dumps({"entries": [
-            {"secret_ref": "dev/BROWSER_IMPORTED", "kind": "secret", "value": value},
-            {"secret_ref": "dev/BROWSER_TOTP", "kind": "totp", "value": "otpauth://totp/Browser?secret=JBSWY3DPEHPK3PXP&period=60"},
+            {"secret_ref": "dev/" + imported_key, "kind": "secret", "value": value},
+            {"secret_ref": "dev/" + totp_key, "kind": "totp", "value": "otpauth://totp/Browser?secret=JBSWY3DPEHPK3PXP&period=60"},
         ]}))
         import_file.chmod(0o600)
         open_page("/secrets/import")
         browser("upload", "#secret-import-file", str(import_file))
         click_button("Preview Import")
-        browser("wait", "--fn", "document.querySelector('#secret-import-result').textContent.includes('BROWSER_IMPORTED')")
+        browser("wait", "--fn", "document.querySelector('#secret-import-result').textContent.includes(" + json.dumps(imported_key) + ")")
         snapshot()
-        check("document.querySelector('#secret-import-result').textContent.includes('BROWSER_TOTP')", "import preview shows per-entry results")
+        check("document.querySelector('#secret-import-result').textContent.includes(" + json.dumps(totp_key) + ")", "import preview shows per-entry results")
         check("!document.querySelector('#secret-import-result').textContent.includes(" + json.dumps(value) + ")", "import preview omits input values")
         click_button("Apply Import")
         browser("wait", "--fn", "document.querySelector('#secret-import-result').textContent.toLowerCase().includes('applied')")
         snapshot()
-        check("document.querySelector('#secret-import-result').textContent.includes('BROWSER_IMPORTED')", "import application shows per-entry results")
-        open_page("/secrets/edit?ref=dev%2FBROWSER_TOTP")
+        check("document.querySelector('#secret-import-result').textContent.includes(" + json.dumps(imported_key) + ")", "import application shows per-entry results")
+        open_page("/secrets/edit?ref=" + urllib.parse.quote("dev/" + totp_key, safe=""))
         click_button("Generate TOTP Code")
         browser("wait", ".secret-plaintext")
         snapshot()
@@ -147,13 +153,13 @@ def main():
         click_button("Delete Secret")
         browser("wait", "--fn", "location.pathname === '/secrets'")
         snapshot()
-        check("!document.querySelector('#secret-results').textContent.includes('BROWSER_PASSWORD')", "confirmed deletion removes entry from list")
+        check("!document.querySelector('#secret-results').textContent.includes(" + json.dumps(key) + ")", "confirmed deletion removes entry from list")
         open_page("/audit")
         browser("select", "#filter-event-type", "secret.created")
         click_button("Filter")
         browser("wait", "--fn", "document.body.textContent.includes('secret.created')")
         snapshot()
-        check("document.body.textContent.includes('BROWSER_PASSWORD')", "existing audit page filters new management actions")
+        check("document.body.textContent.includes(" + json.dumps(key) + ")", "existing audit page filters new management actions")
         open_page("/secrets")
         browser("screenshot", str(directory / "secrets-desktop.png"), "--full")
         browser("set", "viewport", "390", "844")
@@ -168,7 +174,7 @@ def main():
         (directory / "browser-acceptance.json").write_text(json.dumps(receipt, indent=2) + "\n")
         print(json.dumps({"status": "passed", "checks": len(checks), "artifacts": str(directory)}))
     except Exception as error:
-        (directory / "browser-failure.json").write_text(json.dumps({
+        (directory / ("browser-failure-" + session + ".json")).write_text(json.dumps({
             "status": "failed", "error_type": type(error).__name__,
             "stage": str(error) if isinstance(error, AssertionError) else "unexpected browser exception",
             "passed_checks": checks,
