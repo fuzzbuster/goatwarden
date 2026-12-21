@@ -169,10 +169,23 @@ def main():
         check("document.body.textContent.includes(" + json.dumps(key) + ")", "existing audit page filters new management actions")
         open_page("/secrets")
         browser("screenshot", str(directory / "secrets-desktop.png"), "--full")
+        for width in (320, 360, 390, 430, 640):
+            browser("set", "viewport", str(width), "844")
+            check("document.documentElement.scrollWidth <= window.innerWidth",
+                  f"credentials list has no horizontal overflow at {width}px")
+            check("""(() => {
+                const rows = Array.from(document.querySelectorAll('#secret-results tbody tr'));
+                const visible = action => {
+                    if (!action) return false;
+                    const rect = action.getBoundingClientRect();
+                    return rect.width > 0 && rect.left >= 0 && rect.right <= innerWidth;
+                };
+                return rows.length > 0 && rows.every(row =>
+                    visible(row.querySelector('a[href^="/secrets/edit?"]')) &&
+                    visible(row.querySelector('a[href^="/secrets/delete?"]')));
+            })()""", f"Edit and Delete controls are visible at {width}px")
         browser("set", "viewport", "390", "844")
         snapshot()
-        check("document.documentElement.scrollWidth <= window.innerWidth", "mobile page has no horizontal overflow")
-        check("Array.from(document.querySelectorAll('#secret-results a.btn')).every(a => { const r = a.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.right <= innerWidth; })", "mobile Edit and Delete controls are visible without horizontal scrolling")
         browser("screenshot", str(directory / "secrets-mobile.png"), "--full")
         mobile_edit = "#secret-results tbody tr:first-child a[href^='/secrets/edit']"
         browser("scrollintoview", mobile_edit)
