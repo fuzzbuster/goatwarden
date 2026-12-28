@@ -187,6 +187,8 @@ func TestListAccessRequestsBehaviorPin(t *testing.T) {
 	for i := range want {
 		want[i] = requestListInsert(t, st.sqlDB, ag, fmt.Sprintf("req-%02d", i), statuses[i], levels[i], reasons[i], matched[i])
 		want[i].RiskLevel = levels[i]
+		// Migration 7 backfills a 1-hour report wait on every existing row.
+		want[i].ReportWait = time.Hour
 	}
 	want[1].RiskLevel = "low"
 	want[2].RiskReasons = []string{}
@@ -307,6 +309,7 @@ func seedRequestListBenchmark(tb testing.TB, st *Store, size int) []*store.Acces
 		}
 		ar := requestListInsert(tb, tx, ag, id, status, level, reasons, matchedID)
 		ar.RiskLevel = level
+		ar.ReportWait = time.Hour // migration 7 backfill
 		if i%3 != 1 {
 			ar.RiskReasons = []string{"policy"}
 		}
@@ -370,6 +373,7 @@ func TestListAccessRequestsManyMatchedGrantsPin(t *testing.T) {
 		grantID := fmt.Sprintf("grant-%06d", i)
 		ar := requestListInsert(t, tx, ag, fmt.Sprintf("selected-%06d", i), store.AccessRequestStatusPending, "low", "[]", &grantID)
 		ar.RiskLevel, ar.RiskReasons, ar.MatchedGrantID = "low", []string{}, &grantID
+		ar.ReportWait = time.Hour // migration 7 backfill
 		var revokedAt *time.Time
 		if i%2 == 0 {
 			revoked := requestListNow.Add(-time.Minute)
@@ -399,8 +403,8 @@ func TestListAccessRequestsMalformedMatchedGrantPin(t *testing.T) {
 	badID, goodID := "bad-grant", "good-grant"
 	bad := requestListInsert(t, st.sqlDB, ag, "selected-bad", store.AccessRequestStatusPending, "low", "null", &badID)
 	good := requestListInsert(t, st.sqlDB, ag, "selected-good", store.AccessRequestStatusPending, "low", "null", &goodID)
-	bad.RiskLevel, bad.MatchedGrantID = "low", &badID
-	good.RiskLevel, good.MatchedGrantID = "low", &goodID
+	bad.RiskLevel, bad.MatchedGrantID, bad.ReportWait = "low", &badID, time.Hour
+	good.RiskLevel, good.MatchedGrantID, good.ReportWait = "low", &goodID, time.Hour
 	requestListGrant(t, st.sqlDB, ag, badID, "source", requestListNow, nil)
 	good.LatestGrant = requestListGrant(t, st.sqlDB, ag, goodID, "source", requestListNow, nil)
 	good.LatestGrant.AgentName = ag.Name

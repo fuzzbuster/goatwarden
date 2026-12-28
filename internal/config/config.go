@@ -50,6 +50,7 @@ type ServerConfig struct {
 	RequestDefaultTTL         time.Duration `yaml:"request_default_ttl"`
 	RequestMaxTTL             time.Duration `yaml:"request_max_ttl"`
 	GrantTTL                  time.Duration `yaml:"grant_ttl"`
+	CommandReportTimeout      time.Duration `yaml:"command_report_timeout"`
 	LeaseDefaultTTL           time.Duration `yaml:"lease_default_ttl"`
 	LeaseMaxTTL               time.Duration `yaml:"lease_max_ttl"`
 	LeaseDefaultMaxUses       int           `yaml:"lease_default_max_uses"`
@@ -350,6 +351,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Server.GrantTTL <= 0 {
 		c.Server.GrantTTL = 60 * time.Second
+	}
+	if c.Server.CommandReportTimeout <= 0 {
+		c.Server.CommandReportTimeout = time.Hour
 	}
 	if c.Database.Path == "" {
 		c.Database.Path = "goatwarden.db"

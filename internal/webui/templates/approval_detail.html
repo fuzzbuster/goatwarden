@@ -74,6 +74,25 @@
   {{- end}}
 </section>
 
+{{- if .Request.ReportDeadline}}
+<section class="card">
+  <div class="page-header" style="margin-bottom:0.5rem;">
+    <h2 style="margin:0;font-size:1.05rem;">命令执行回报</h2>
+  </div>
+  {{- if eq .Request.ExecutionReport "reported"}}
+    {{- if .Request.ReportedExitCode}}
+    <p>执行方已上报退出码 <strong>{{.Request.ReportedExitCode}}</strong>，耗时 {{.Request.ReportedDuration}} 毫秒。</p>
+    {{- else}}
+    <p>执行方已回报本命令。</p>
+    {{- end}}
+  {{- else if eq .Request.ExecutionReport "unknown"}}
+    <div class="alert alert-warn" role="alert">执行结果未知：等待回报的时限已过，代理服务尚未收到执行方的上报。</div>
+  {{- else}}
+    <p>等待执行方回报命令结果（截止 {{.Request.ReportDeadline.UTC.Format "2006-01-02 15:04:05 UTC"}}）。</p>
+  {{- end}}
+</section>
+{{- end}}
+
 {{template "approval_decision_partial" .}}
 <p><a href="/audit?request_id={{.Request.ID}}">查看本申请的审批与兑换历史</a></p>
 {{end}}

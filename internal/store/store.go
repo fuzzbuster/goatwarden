@@ -34,8 +34,8 @@ type Repository interface {
 		now time.Time,
 	) (bool, error)
 	CASReopenPolicyApproval(ctx context.Context, id string) (bool, error)
-	CASConsumeAccessRequest(ctx context.Context, id string) (bool, error)
-	CASMarkAccessRequestCompleted(ctx context.Context, id, agentID string, completedAt time.Time) (bool, error)
+	CASConsumeAccessRequest(ctx context.Context, id string, now time.Time, reportWait time.Duration) (bool, error)
+	CASMarkAccessRequestCompleted(ctx context.Context, id, agentID string, completedAt time.Time, exitCode int, durationMS int64) (bool, error)
 
 	// Grants & Leases
 	CreateGrant(ctx context.Context, params CreateGrantParams) (*Grant, error)

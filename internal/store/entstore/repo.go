@@ -224,27 +224,38 @@ func (r *repo) GetOwnedAccessRequest(ctx context.Context, id, agentID string) (*
 	return ar, nil
 }
 
+const requestExtraColumns = `id, completed_at, matched_grant_id, risk_level, risk_reasons, approval_source,
+	redeemed_at, report_wait_ns, report_exit_code, report_duration_ms`
+
+type requestExtras struct {
+	id string
+	completed, redeemed sql.NullTime
+	matched, risk, reasons sql.NullString
+	source store.ApprovalSource
+	wait time.Duration
+	exit, duration sql.NullInt64
+}
+
+func scanRequestExtras(row interface{ Scan(...any) error }) (requestExtras, error) {
+	var x requestExtras
+	err := row.Scan(&x.id, &x.completed, &x.matched, &x.risk, &x.reasons, &x.source,
+		&x.redeemed, &x.wait, &x.exit, &x.duration)
+	return x, err
+}
+
 func (r *repo) populateRequestExtras(ctx context.Context, ar *store.AccessRequest) error {
-	var (
-		completedRaw sql.NullTime
-		matchedGrant sql.NullString
-		riskLevel    sql.NullString
-		riskReasons  sql.NullString
-	)
-	if err := r.sqlExec.QueryRowContext(
-		ctx,
-		`SELECT completed_at, matched_grant_id, risk_level, risk_reasons, approval_source FROM access_requests WHERE id = ?`,
-		ar.ID,
-	).Scan(&completedRaw, &matchedGrant, &riskLevel, &riskReasons, &ar.ApprovalSource); err != nil {
+	x, err := scanRequestExtras(r.sqlExec.QueryRowContext(ctx,
+		"SELECT " + requestExtraColumns + " FROM access_requests WHERE id = ?", ar.ID))
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		return err
 	}
-	applyRequestExtras(ar, completedRaw, matchedGrant, riskLevel, riskReasons)
-	if matchedGrant.Valid && matchedGrant.String != "" {
+	x.apply(ar)
+	if x.matched.Valid && x.matched.String != "" {
 		if ar.LatestGrant == nil {
-			if g, err := r.GetGrantByID(ctx, matchedGrant.String); err == nil {
+			if g, err := r.GetGrantByID(ctx, x.matched.String); err == nil {
 				ar.LatestGrant = g
 			}
 		}
@@ -257,24 +268,37 @@ func (r *repo) populateRequestExtras(ctx context.Context, ar *store.AccessReques
 	return nil
 }
 
-func applyRequestExtras(ar *store.AccessRequest, completedRaw sql.NullTime, matchedGrant, riskLevel, riskReasons sql.NullString) {
-	if completedRaw.Valid {
-		ts := completedRaw.Time.UTC()
+func (x requestExtras) apply(ar *store.AccessRequest) {
+	ar.ApprovalSource = x.source
+	ar.ReportWait = x.wait
+	if x.redeemed.Valid {
+		at := x.redeemed.Time.UTC()
+		ar.RedeemedAt = &at
+	}
+	if x.exit.Valid {
+		code := int(x.exit.Int64)
+		ar.ExitCode = &code
+	}
+	if x.duration.Valid {
+		ar.DurationMS = &x.duration.Int64
+	}
+	if x.completed.Valid {
+		ts := x.completed.Time.UTC()
 		ar.CompletedAt = &ts
 	}
-	if riskLevel.Valid && riskLevel.String != "" {
-		ar.RiskLevel = riskLevel.String
+	if x.risk.Valid && x.risk.String != "" {
+		ar.RiskLevel = x.risk.String
 	} else {
 		ar.RiskLevel = "low"
 	}
-	if riskReasons.Valid && riskReasons.String != "" && riskReasons.String != "null" {
+	if x.reasons.Valid && x.reasons.String != "" && x.reasons.String != "null" {
 		var parsed []string
-		if err := json.Unmarshal([]byte(riskReasons.String), &parsed); err == nil {
+		if err := json.Unmarshal([]byte(x.reasons.String), &parsed); err == nil {
 			ar.RiskReasons = parsed
 		}
 	}
-	if matchedGrant.Valid && matchedGrant.String != "" {
-		mg := matchedGrant.String
+	if x.matched.Valid && x.matched.String != "" {
+		mg := x.matched.String
 		ar.MatchedGrantID = &mg
 	}
 }
@@ -316,28 +340,19 @@ func (r *repo) populateRequestListExtras(ctx context.Context, requests []*store.
 			args[i] = ar.ID
 			byID[ar.ID] = ar
 		}
-		query := `SELECT id, completed_at, matched_grant_id, risk_level, risk_reasons, approval_source FROM access_requests WHERE id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",") + `)`
+		query := `SELECT ` + requestExtraColumns + ` FROM access_requests WHERE id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",") + `)`
 		rows, err := r.sqlExec.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
-			var (
-				id           string
-				completedRaw sql.NullTime
-				matchedGrant sql.NullString
-				riskLevel    sql.NullString
-				riskReasons  sql.NullString
-			)
-			var source store.ApprovalSource
-			if err := rows.Scan(&id, &completedRaw, &matchedGrant, &riskLevel, &riskReasons, &source); err != nil {
+			x, err := scanRequestExtras(rows)
+			if err != nil {
 				_ = rows.Close()
 				return err
 			}
-			ar := byID[id]
-			ar.ApprovalSource = source
-			loaded[id] = true
-			applyRequestExtras(ar, completedRaw, matchedGrant, riskLevel, riskReasons)
+			loaded[x.id] = true
+			x.apply(byID[x.id])
 		}
 		err = rows.Err()
 		_ = rows.Close()
@@ -485,27 +500,24 @@ func (r *repo) CASReopenPolicyApproval(ctx context.Context, id string) (bool, er
 	return n == 1, err
 }
 
-func (r *repo) CASConsumeAccessRequest(ctx context.Context, id string) (bool, error) {
-	affected, err := r.accessRequests.Update().
-		Where(
-			accessrequest.IDEQ(id),
-			accessrequest.StatusEQ(accessrequest.StatusApproved),
-		).
-		SetStatus(accessrequest.StatusConsumed).
-		Save(ctx)
+func (r *repo) CASConsumeAccessRequest(ctx context.Context, id string, now time.Time, reportWait time.Duration) (bool, error) {
+	res, err := r.sqlExec.ExecContext(ctx, `UPDATE access_requests
+		SET status = 'consumed', redeemed_at = ?, report_wait_ns = ? WHERE id = ? AND status = 'approved'`,
+		now.UTC(), int64(reportWait), id)
 	if err != nil {
 		return false, err
 	}
-	return affected == 1, nil
+	count, err := res.RowsAffected()
+	return count == 1, err
 }
 
-func (r *repo) CASMarkAccessRequestCompleted(ctx context.Context, id, agentID string, completedAt time.Time) (bool, error) {
+func (r *repo) CASMarkAccessRequestCompleted(ctx context.Context, id, agentID string, completedAt time.Time, exitCode int, durationMS int64) (bool, error) {
 	res, err := r.sqlExec.ExecContext(
 		ctx,
 		`UPDATE access_requests
-		 SET completed_at = ?
+		 SET completed_at = ?, report_exit_code = ?, report_duration_ms = ?
 		 WHERE id = ? AND agent_id = ? AND status IN ('approved', 'consumed') AND completed_at IS NULL`,
-		completedAt.UTC(), id, agentID,
+		completedAt.UTC(), exitCode, durationMS, id, agentID,
 	)
 	if err != nil {
 		return false, err

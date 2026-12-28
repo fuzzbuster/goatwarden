@@ -80,6 +80,14 @@ type AccessRequestView struct {
 	DecidedAt          *time.Time           `json:"decided_at,omitempty"`
 	CreatedAt          time.Time            `json:"created_at"`
 	Grant              *GrantSummary        `json:"grant,omitempty"`
+	// ExecutionReport describes whether the Agent has reported the command
+	// outcome after redemption: pending (still waiting), reported (event
+	// recorded), or unknown (the wait window expired without a report).
+	ExecutionReport  string     `json:"execution_report,omitempty"`
+	ReportedExitCode *int       `json:"reported_exit_code,omitempty"`
+	ReportedDuration *int64     `json:"reported_duration_ms,omitempty"`
+	ReportedAt       *time.Time `json:"reported_at,omitempty"`
+	ReportDeadline   *time.Time `json:"report_deadline,omitempty"`
 }
 
 // CreateRequest evaluates Policy Rules for an Agent's Access Request, persists
@@ -560,7 +568,7 @@ func (s *Service) CompleteRequest(ctx context.Context, ag *store.Agent, reqID st
 			return fmt.Errorf("%w: completion can only be reported for approved or consumed requests", ErrConflict)
 		}
 
-		marked, err := tx.CASMarkAccessRequestCompleted(ctx, ar.ID, ag.ID, now)
+		marked, err := tx.CASMarkAccessRequestCompleted(ctx, ar.ID, ag.ID, now, *input.ExitCode, *input.DurationMS)
 		if err != nil {
 			return fmt.Errorf("mark access request completed: %w", err)
 		}
@@ -744,7 +752,32 @@ func (s *Service) requestView(ar *store.AccessRequest, evaluated *policy.EvalRes
 			CreatedAt:           g.CreatedAt,
 		}
 	}
+	s.fillExecutionReport(&resp, ar)
 	return resp
+}
+
+// fillExecutionReport derives the approver-facing command report state from
+// redeemed_at, the per-request report wait window, and the recorded outcome.
+// A report is never deleted; late reports after the deadline stay "reported".
+func (s *Service) fillExecutionReport(resp *AccessRequestView, ar *store.AccessRequest) {
+	if ar.RedeemedAt == nil {
+		return
+	}
+	deadline := ar.RedeemedAt.Add(ar.ReportWait)
+	resp.ReportDeadline = &deadline
+	if ar.CompletedAt != nil {
+		resp.ExecutionReport = "reported"
+		at := *ar.CompletedAt
+		resp.ReportedAt = &at
+		resp.ReportedExitCode = ar.ExitCode
+		resp.ReportedDuration = ar.DurationMS
+		return
+	}
+	if !s.clock.Now().UTC().Before(deadline) {
+		resp.ExecutionReport = "unknown"
+		return
+	}
+	resp.ExecutionReport = "pending"
 }
 
 func derefString(s *string) string {

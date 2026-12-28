@@ -223,7 +223,7 @@ func (s *Service) finalizeRedemption(
 			return fmt.Errorf("%w: grant is no longer redeemable", ErrGrantNotRedeemable)
 		}
 
-		consumedReq, err := tx.CASConsumeAccessRequest(ctx, ar.ID)
+		consumedReq, err := tx.CASConsumeAccessRequest(ctx, ar.ID, now, s.commandReportWait)
 		if err != nil {
 			return err
 		}

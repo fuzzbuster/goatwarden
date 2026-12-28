@@ -432,25 +432,51 @@ func (a *brokerAPI) RedeemAccessRequest(ctx context.Context, requestID string) (
 	return okResp.Secrets, nil
 }
 
+// CompleteAccessRequest reports the already-computed command outcome. Only
+// sending the report is retried here; the underlying command never runs again.
+// A server that already recorded the result (already_completed, including a
+// retry that arrived after the first attempt succeeded) is treated as success.
 func (a *brokerAPI) CompleteAccessRequest(ctx context.Context, requestID string, exitCode int, durationMS int64) error {
-	var errResp brokerAPIError
-
-	resp, err := a.http.R().
-		SetContext(ctx).
-		SetPathParam("id", requestID).
-		SetBody(completeRequestPayload{
-			ExitCode:   exitCode,
-			DurationMS: durationMS,
-		}).
-		SetError(&errResp).
-		Post("/v1/requests/{id}/complete")
-	if err != nil {
-		return fmt.Errorf("report command completion for access request %s: %w", requestID, err)
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			backoff := 200*time.Millisecond << (attempt - 1)
+			select {
+			case <-ctx.Done():
+				return lastErr
+			case <-time.After(backoff):
+			}
+		}
+		var errResp brokerAPIError
+		resp, err := a.http.R().
+			SetContext(ctx).
+			SetPathParam("id", requestID).
+			SetBody(completeRequestPayload{
+				ExitCode:   exitCode,
+				DurationMS: durationMS,
+			}).
+			SetError(&errResp).
+			Post("/v1/requests/{id}/complete")
+		if err != nil {
+			lastErr = fmt.Errorf("report command completion for access request %s: %w", requestID, err)
+			continue
+		}
+		switch {
+		case resp.StatusCode() == http.StatusOK:
+			return nil
+		case resp.StatusCode() == http.StatusConflict && errResp.Error == "already_completed":
+			// The result was recorded (possibly by an earlier attempt whose
+			// acknowledgement was lost). Idempotent: do not report it again.
+			return nil
+		case resp.StatusCode() >= 500:
+			lastErr = errors.New(errResp.format(resp.StatusCode()))
+			continue
+		default:
+			return errors.New(errResp.format(resp.StatusCode()))
+		}
 	}
-	if resp.StatusCode() != http.StatusOK {
-		return errors.New(errResp.format(resp.StatusCode()))
-	}
-	return nil
+	return lastErr
 }
 
 func (a *brokerAPI) ListApprovals(ctx context.Context, status string) ([]accessRequestResponse, error) {

@@ -181,6 +181,7 @@ func buildServerWithLifecycle(
 		RequestDefaultTTL:         cfg.Server.RequestDefaultTTL,
 		RequestMaxTTL:             cfg.Server.RequestMaxTTL,
 		GrantTTL:                  cfg.Server.GrantTTL,
+		CommandReportTimeout:      cfg.Server.CommandReportTimeout,
 		LeaseDefaultTTL:           cfg.Server.LeaseDefaultTTL,
 		LeaseMaxTTL:               cfg.Server.LeaseMaxTTL,
 		LeaseDefaultMaxUses:       cfg.Server.LeaseDefaultMaxUses,

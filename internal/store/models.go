@@ -94,6 +94,10 @@ type AccessRequest struct {
 	RiskReasons    []string
 	ExpiresAt      time.Time
 	DecidedAt      *time.Time
+	RedeemedAt     *time.Time
+	ReportWait     time.Duration
+	ExitCode       *int
+	DurationMS     *int64
 	CompletedAt    *time.Time
 	MatchedGrantID *string
 	CreatedAt      time.Time

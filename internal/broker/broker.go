@@ -66,6 +66,7 @@ const (
 	defaultLeaseTTL                  = 15 * time.Minute
 	defaultLeaseMaxTTL               = 4 * time.Hour
 	defaultLeaseMaxUses              = 100
+	defaultCommandReportTimeout      = time.Hour
 )
 
 // PendingRequestEvent carries non-secret metadata for a newly pending Access Request
@@ -112,6 +113,7 @@ type Options struct {
 	RequestDefaultTTL         time.Duration
 	RequestMaxTTL             time.Duration
 	GrantTTL                  time.Duration
+	CommandReportTimeout      time.Duration
 	LeaseDefaultTTL           time.Duration
 	LeaseMaxTTL               time.Duration
 	LeaseDefaultMaxUses       int
@@ -142,6 +144,7 @@ type Service struct {
 	requestDefaultTTL   time.Duration
 	requestMaxTTL       time.Duration
 	grantTTL            time.Duration
+	commandReportWait   time.Duration
 	leaseDefaultTTL     time.Duration
 	leaseMaxTTL         time.Duration
 	leaseDefaultMaxUses int
@@ -174,6 +177,9 @@ func New(opts Options) (*Service, error) {
 	}
 	if opts.GrantTTL <= 0 {
 		opts.GrantTTL = 60 * time.Second
+	}
+	if opts.CommandReportTimeout <= 0 {
+		opts.CommandReportTimeout = defaultCommandReportTimeout
 	}
 	if opts.LeaseDefaultTTL <= 0 {
 		opts.LeaseDefaultTTL = defaultLeaseTTL
@@ -235,7 +241,8 @@ func New(opts Options) (*Service, error) {
 		requestDefaultTTL:   opts.RequestDefaultTTL,
 		requestMaxTTL:       opts.RequestMaxTTL,
 		grantTTL:            opts.GrantTTL,
-		leaseDefaultTTL:     opts.LeaseDefaultTTL,
+		commandReportWait:   opts.CommandReportTimeout,
+		leaseDefaultTTL:      opts.LeaseDefaultTTL,
 		leaseMaxTTL:         opts.LeaseMaxTTL,
 		leaseDefaultMaxUses: opts.LeaseDefaultMaxUses,
 		maxPollWait:         opts.MaxPollWait,

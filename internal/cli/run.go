@@ -108,6 +108,7 @@ type commandResult struct {
 	exitCode   int
 	durationMS int64
 	startErr   error
+	reportErr  error
 	errorText  string
 }
 
@@ -133,7 +134,10 @@ func runRedeemedCommand(ctx context.Context, api *brokerAPI, requestID string, p
 
 	completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_ = api.CompleteAccessRequest(completeCtx, requestID, result.exitCode, result.durationMS)
+	// The command itself already finished. Report failure must not change the
+	// reported exit code; it is surfaced separately in the receipt so the Agent
+	// knows the Approver may later see "执行结果未知".
+	result.reportErr = api.CompleteAccessRequest(completeCtx, requestID, result.exitCode, result.durationMS)
 	return result, nil
 }
 

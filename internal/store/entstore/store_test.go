@@ -32,13 +32,13 @@ func TestOpenSQLiteAppliesVersionedMigrationsIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 6 ||
+	if len(applied) != 7 ||
 		applied[0].Version != 1 || applied[0].Name != "0001_initial_ent_schema" ||
 		applied[1].Version != 2 || applied[1].Name != "0002_audit_hash_chain_and_complete_guard" ||
 		applied[2].Version != 3 || applied[2].Name != "0003_lease_grants_and_im_messages" ||
 		applied[3].Version != 4 || applied[3].Name != "0004_request_risk_metadata" ||
 		applied[4].Version != 5 || applied[4].Name != "0005_audit_secret_ref_index" ||
-		applied[5].Version != 6 || applied[5].Name != "0006_request_approval_source" {
+		applied[5].Version != 6 || applied[5].Name != "0006_request_approval_source" || applied[6].Version != 7 || applied[6].Name != "0007_command_reports" {
 		t.Fatalf("unexpected applied migrations: %+v", applied)
 	}
 	firstAppliedAt := applied[0].AppliedAt
@@ -57,7 +57,7 @@ func TestOpenSQLiteAppliesVersionedMigrationsIdempotently(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations reopen: %v", err)
 	}
-	if len(applied2) != 6 || !applied2[0].AppliedAt.Equal(firstAppliedAt) {
+	if len(applied2) != 7 || !applied2[0].AppliedAt.Equal(firstAppliedAt) {
 		t.Fatalf("expected idempotent migration record, got %+v (orig appliedAt=%v)", applied2, firstAppliedAt)
 	}
 }
@@ -114,7 +114,7 @@ func TestOpenSQLiteAdoptsLegacyMVPDatabaseAndBackfillsAuditChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 6 || applied[0].Version != 1 || applied[1].Version != 2 || applied[2].Version != 3 || applied[3].Version != 4 || applied[4].Version != 5 || applied[5].Version != 6 {
+	if len(applied) != 7 || applied[0].Version != 1 || applied[1].Version != 2 || applied[2].Version != 3 || applied[3].Version != 4 || applied[4].Version != 5 || applied[5].Version != 6 || applied[6].Version != 7 {
 		t.Fatalf("expected migrations 1..6 recorded, got %+v", applied)
 	}
 
@@ -302,7 +302,7 @@ func TestRunInTxRollbackAndConcurrentCASGrantConsumptionAndCompleteGuard(t *test
 				if !ok {
 					return store.ErrConflict
 				}
-				okReq, err := tx.CASConsumeAccessRequest(ctx, "req-1")
+				okReq, err := tx.CASConsumeAccessRequest(ctx, "req-1", now, time.Hour)
 				if err != nil {
 					return err
 				}
@@ -325,11 +325,11 @@ func TestRunInTxRollbackAndConcurrentCASGrantConsumptionAndCompleteGuard(t *test
 	}
 
 	// CASMarkAccessRequestCompleted must succeed exactly once.
-	ok1, err := st.CASMarkAccessRequestCompleted(ctx, "req-1", "ag-1", now.Add(10*time.Second))
+	ok1, err := st.CASMarkAccessRequestCompleted(ctx, "req-1", "ag-1", now.Add(10*time.Second), 0, 20)
 	if err != nil || !ok1 {
 		t.Fatalf("first CASMarkAccessRequestCompleted = (%v, %v), want (true, nil)", ok1, err)
 	}
-	ok2, err := st.CASMarkAccessRequestCompleted(ctx, "req-1", "ag-1", now.Add(11*time.Second))
+	ok2, err := st.CASMarkAccessRequestCompleted(ctx, "req-1", "ag-1", now.Add(11*time.Second), 0, 20)
 	if err != nil || ok2 {
 		t.Fatalf("second CASMarkAccessRequestCompleted = (%v, %v), want (false, nil)", ok2, err)
 	}

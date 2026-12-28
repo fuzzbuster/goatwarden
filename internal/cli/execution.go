@@ -47,6 +47,10 @@ type runReceipt struct {
 	ErrorCode       string   `json:"error_code,omitempty"`
 	Message         string   `json:"message,omitempty"`
 	Guidance        string   `json:"guidance,omitempty"`
+	// ReportStatus is "reported" once the Broker recorded this command's
+	// outcome, or "report_failed" when every retry was lost. The exit code
+	// stays the real command result; the Approver may later see it as unknown.
+	ReportStatus string `json:"report_status,omitempty"`
 }
 
 func receiptFor(ar *accessRequestResponse) runReceipt {
@@ -165,6 +169,13 @@ func (api *brokerAPI) runCommand(ctx context.Context, run commandRun) (runReceip
 	}
 	r.Status = "completed"
 	r.ExitCode = &result.exitCode
+	if result.reportErr != nil {
+		// The command result is real and unchanged; only the Broker report
+		// was lost. Retry is bounded and already attempted in CompleteAccessRequest.
+		r.ReportStatus = "report_failed"
+	} else {
+		r.ReportStatus = "reported"
+	}
 	if result.exitCode != 0 {
 		err := &ExitError{Code: result.exitCode, Msg: fmt.Sprintf("command exited with status %d", result.exitCode), Silent: true}
 		return r.failure("completed", "command_failed", "", err)

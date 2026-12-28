@@ -24,6 +24,9 @@ var auditSecretRefIndexSQL string
 //go:embed 0006_request_approval_source.sql
 var requestApprovalSourceSQL string
 
+//go:embed 0007_command_reports.sql
+var commandReportsSQL string
+
 // schemaMigrations lists all ordered, versioned schema migrations.
 // Version 1 adopts both fresh databases and legacy MVP databases previously
 // bootstrapped by ent's Schema.Create; subsequent schema changes append
@@ -61,6 +64,7 @@ var schemaMigrations = []schemaMigration{
 		Name:    "0006_request_approval_source",
 		SQL:     requestApprovalSourceSQL,
 	},
+	{Version: 7, Name: "0007_command_reports", SQL: commandReportsSQL},
 }
 
 func migrateV4RequestRiskMetadata(ctx context.Context, db *sql.DB, _ *ent.Client) error {
