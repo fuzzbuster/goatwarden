@@ -29,7 +29,8 @@ var (
 	// ErrUnauthorized indicates missing or invalid caller credentials.
 	ErrUnauthorized = errors.New("unauthorized")
 	// ErrAgentRevoked indicates the authenticating Agent API key has been revoked.
-	ErrAgentRevoked = errors.New("agent api key has been revoked")
+	ErrAgentRevoked       = errors.New("agent api key has been revoked")
+	ErrReapprovalRequired = errors.New("access request requires human reapproval")
 	// ErrPolicyDenied indicates the Policy Engine denied an Access Request.
 	ErrPolicyDenied = errors.New("access request denied by policy")
 	// ErrProviderFailed indicates an upstream Secret Provider error.

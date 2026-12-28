@@ -135,7 +135,6 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		RiskLevel:  riskLevelStr,
 	})
 	decision := evalRes.Decision
-	_, effectiveMaxLeaseTTL := s.leaseEligibility(evalRes)
 
 	cmdOrAction := formatCommandOrAction(input.Mode, input.Command, input.Action)
 	var reasonPtr *string
@@ -337,42 +336,32 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		return nil, err
 	}
 
-	if createdAR.Status == store.AccessRequestStatusPending {
-		s.approvalEvents.Broadcast(ApprovalQueueEvent{
-			Event:     AuditEventRequestCreated,
-			RequestID: createdAR.ID,
-			Status:    string(createdAR.Status),
-			Timestamp: now,
-		})
-		if s.notifier != nil {
-			s.dispatchPendingNotification(PendingRequestEvent{
-				RequestID:   createdAR.ID,
-				AgentID:     ag.ID,
-				AgentName:   ag.Name,
-				AgentTags:   append([]string(nil), ag.Tags...),
-				SecretRefs:  append([]string(nil), createdAR.SecretRefs...),
-				Mode:        string(createdAR.Mode),
-				Command:     append([]string(nil), createdAR.Command...),
-				Action:      derefString(createdAR.Action),
-				Reason:      derefString(createdAR.Reason),
-				ClientIP:    createdAR.ClientIP,
-				RiskLevel:   riskLevelStr,
-				RiskReasons: append([]string(nil), assessment.Reasons...),
-				AllowLease:  evalRes.AllowLease,
-				MaxLeaseTTL: effectiveMaxLeaseTTL,
-				ExpiresAt:   createdAR.ExpiresAt,
-				CreatedAt:   createdAR.CreatedAt,
-			})
-		}
-	}
-
 	createdAR.Agent = ag
 	createdAR.LatestGrant = createdGrant
+	if createdAR.Status == store.AccessRequestStatusPending {
+		s.notifyPending(createdAR, evalRes, AuditEventRequestCreated)
+	}
 	view := s.requestView(createdAR, &evalRes)
 	if decision == policy.DecisionDeny {
 		return &view, ErrPolicyDenied
 	}
 	return &view, nil
+}
+
+func (s *Service) notifyPending(ar *store.AccessRequest, evaluation policy.EvalResult, event string) {
+	s.approvalEvents.Broadcast(ApprovalQueueEvent{
+		Event: event, RequestID: ar.ID, Status: string(ar.Status), Timestamp: s.clock.Now().UTC(),
+	})
+	if s.notifier != nil {
+		allow, ttl := s.leaseEligibility(evaluation)
+		s.dispatchPendingNotification(PendingRequestEvent{
+			RequestID: ar.ID, AgentID: ar.AgentID, AgentName: ar.Agent.Name, AgentTags: slices.Clone(ar.Agent.Tags),
+			SecretRefs: slices.Clone(ar.SecretRefs), Mode: string(ar.Mode), Command: slices.Clone(ar.Command),
+			Action: derefString(ar.Action), Reason: derefString(ar.Reason), ClientIP: ar.ClientIP,
+			RiskLevel: ar.RiskLevel, RiskReasons: slices.Clone(ar.RiskReasons), AllowLease: allow,
+			MaxLeaseTTL: ttl, ExpiresAt: ar.ExpiresAt, CreatedAt: ar.CreatedAt,
+		})
+	}
 }
 
 // GetRequest returns the current state of an Agent-owned Access Request,
@@ -741,7 +730,7 @@ func (s *Service) requestView(ar *store.AccessRequest, evaluated *policy.EvalRes
 			resp.AgentTags = ag.Tags
 		}
 	}
-	if g := ar.LatestGrant; g != nil {
+	if g := ar.LatestGrant; g != nil && (ar.Status == store.AccessRequestStatusApproved || ar.Status == store.AccessRequestStatusConsumed) {
 		resp.Grant = &GrantSummary{
 			ID:                  g.ID,
 			Mode:                string(g.Mode),

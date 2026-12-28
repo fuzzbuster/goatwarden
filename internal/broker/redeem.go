@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/goatwarden/goatwarden/internal/policy"
 	"github.com/goatwarden/goatwarden/internal/provider"
 	"github.com/goatwarden/goatwarden/internal/provider/local"
 	"github.com/goatwarden/goatwarden/internal/store"
@@ -49,6 +50,9 @@ func (s *Service) redeemRequest(ctx context.Context, ag *store.Agent, reqID, cli
 	if ar.Status == store.AccessRequestStatusPending && !ar.ExpiresAt.After(now) {
 		_, _ = s.expireRequestIfDue(ctx, ar.ID, now)
 	}
+	if ar.Status == store.AccessRequestStatusPending && ar.ExpiresAt.After(now) && ar.LatestGrant != nil {
+		return nil, ErrReapprovalRequired
+	}
 	if ar.Status != store.AccessRequestStatusApproved {
 		return nil, fmt.Errorf("%w: access request is not in approved state", ErrGrantNotRedeemable)
 	}
@@ -60,17 +64,9 @@ func (s *Service) redeemRequest(ctx context.Context, ag *store.Agent, reqID, cli
 	}
 	defer s.redeeming.Delete(ar.ID)
 
-	var g *store.Grant
-	if ar.MatchedGrantID != nil && *ar.MatchedGrantID != "" {
-		g, err = s.store.GetGrantByID(ctx, *ar.MatchedGrantID)
-	} else {
-		g, err = s.store.GetLatestGrantForRequest(ctx, ar.ID, ag.ID)
-	}
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, fmt.Errorf("%w: no grant available for access request", ErrGrantNotRedeemable)
-		}
-		return nil, fmt.Errorf("load grant: %w", err)
+	g := ar.LatestGrant
+	if g == nil {
+		return nil, fmt.Errorf("%w: no grant available for access request", ErrGrantNotRedeemable)
 	}
 	if g.AgentID != ag.ID || g.RevokedAt != nil || g.RemainingUses <= 0 || !g.ExpiresAt.After(s.clock.Now().UTC()) {
 		return nil, fmt.Errorf("%w: grant is not active", ErrGrantNotRedeemable)
@@ -92,6 +88,11 @@ func (s *Service) redeemRequest(ctx context.Context, ag *store.Agent, reqID, cli
 		if !leaseCoversRequest(g, origin, ar.SecretRefs, string(ar.Mode), ar.Command, derefString(ar.Action)) {
 			return nil, fmt.Errorf("%w: lease does not cover the command", ErrGrantNotRedeemable)
 		}
+	}
+
+	evaluation := s.evaluateStoredRequest(ar)
+	if evaluation.Decision == policy.DecisionDeny || (evaluation.Decision == policy.DecisionRequireApproval && ar.ApprovalSource == store.ApprovalPolicy) {
+		return nil, s.blockRedemption(ctx, ar, g, evaluation, clientIP)
 	}
 
 	// Fetch without holding a database transaction or persistently reserving a
@@ -116,6 +117,53 @@ func (s *Service) redeemRequest(ctx context.Context, ag *store.Agent, reqID, cli
 	})
 
 	return secrets, nil
+}
+
+// A blocked redemption never reads the provider or spends a use. Reopening the
+// original request retires its automatic grant in the same transaction as the audit.
+func (s *Service) blockRedemption(ctx context.Context, ar *store.AccessRequest, g *store.Grant, evaluation policy.EvalResult, clientIP string) error {
+	now := s.clock.Now().UTC()
+	reopen := evaluation.Decision == policy.DecisionRequireApproval
+	err := s.store.RunInTx(ctx, func(ctx context.Context, tx store.Repository) error {
+		event := AuditEventRedemptionDenied
+		if reopen {
+			changed, err := tx.CASReopenPolicyApproval(ctx, ar.ID)
+			if err != nil {
+				return err
+			}
+			if !changed {
+				return ErrReapprovalRequired // Caller reads the current decision under the same ID.
+			}
+			if _, _, err := tx.CASRevokeGrant(ctx, g.ID, now); err != nil {
+				return err
+			}
+			event = AuditEventReapprovalRequired
+		}
+		action := formatCommandOrAction(string(ar.Mode), ar.Command, derefString(ar.Action))
+		decision := string(evaluation.Decision)
+		_, err := tx.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+			ID: uuid.NewString(), EventType: event, ActorType: store.AuditActorTypeSystem, ActorID: "policy",
+			RequestID: &ar.ID, GrantID: &g.ID, SecretRefs: ar.SecretRefs, CommandOrAction: &action,
+			Reason: ar.Reason, Decision: &decision, ClientIP: &clientIP, CreatedAt: now,
+			Metadata: map[string]any{"agent_id": ar.AgentID, "approval_source": string(ar.ApprovalSource)},
+		})
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if !reopen {
+		return ErrPolicyDenied
+	}
+	if !ar.ExpiresAt.After(now) {
+		if _, err := s.expireRequestIfDue(ctx, ar.ID, now); err != nil {
+			return err
+		}
+	} else {
+		ar.Status = store.AccessRequestStatusPending
+		s.notifyPending(ar, evaluation, AuditEventReapprovalRequired)
+	}
+	return ErrReapprovalRequired
 }
 
 func (s *Service) fetchApprovedSecrets(ctx context.Context, secretRefs []string) (map[string]string, map[string]int64, error) {
@@ -225,6 +273,10 @@ func (s *Service) auditLocalRedemptionFailure(ctx context.Context, ar *store.Acc
 		result = "locked"
 	case errors.Is(failure, local.ErrAuditUnavailable):
 		result = "audit_unavailable"
+	case errors.Is(failure, ErrPolicyDenied):
+		result = "policy_denied"
+	case errors.Is(failure, ErrReapprovalRequired):
+		result = "reapproval_required"
 	case errors.Is(failure, ErrGrantNotRedeemable):
 		result = "conflict"
 	}

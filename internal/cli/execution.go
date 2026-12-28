@@ -73,7 +73,13 @@ func (r runReceipt) failure(status, code, guidance string, err error) (runReceip
 }
 
 func (api *brokerAPI) runCommand(ctx context.Context, run commandRun) (runReceipt, error) {
-	ar, err := api.CreateAccessRequest(ctx, createAccessRequestPayload{
+	approvalCtx := ctx
+	if run.timeout > 0 {
+		var cancel context.CancelFunc
+		approvalCtx, cancel = context.WithTimeout(ctx, run.timeout)
+		defer cancel()
+	}
+	ar, err := api.CreateAccessRequest(approvalCtx, createAccessRequestPayload{
 		SecretRefs: run.plan.secretRefs, Mode: "cli", Command: run.child.argv,
 		Reason: strings.TrimSpace(run.reason), TTLSeconds: int(math.Ceil(run.timeout.Seconds())),
 	})
@@ -92,41 +98,55 @@ func (api *brokerAPI) runCommand(ctx context.Context, run commandRun) (runReceip
 		}
 	}
 
-	if ar.Status == "pending" {
-		if run.onPending != nil {
-			if err := run.onPending(ar.ID); err != nil {
-				return r.failure("failed", "progress_failed", "", err)
-			}
-		}
-		ar, err = waitForApproval(ctx, api, ar, run.timeout, run.progress)
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return r.failure("cancelled", "cancelled", "", err)
-			}
-			if ExitCode(err) == ExitCodeTimeout {
-				return r.failure("timeout", "approval_timeout", "Check the request ID for the final Broker decision.", err)
-			}
-			return r.failure("failed", "wait_failed", "", err)
-		}
+	var values map[string]string
+	for {
 		r = receiptFor(ar)
-	} else if ar.ApprovalSource == "lease_reuse" && ar.Grant != nil {
-		_, _ = fmt.Fprintf(run.progress, "goatwarden: access request %s approved via active lease %s (remaining before redeem: %d/%d, expires %s)\n",
-			ar.ID, ar.Grant.ID, ar.Grant.RemainingUses, ar.Grant.MaxUses, ar.Grant.ExpiresAt.UTC().Format(time.RFC3339))
-	}
-	if ar.Status != "approved" {
-		err = handleTerminalDecision(ar, run.progress)
-		switch ar.Status {
-		case "denied":
-			return r.failure("denied", "approver_denied", "Review the decision note and risk reasons with the Approver.", err)
-		case "expired":
-			return r.failure("expired", "request_expired", "Resubmit when an Approver is available.", err)
-		default:
-			return r.failure(ar.Status, "unexpected_status", "", err)
+		if ar.Status == "pending" {
+			if run.onPending != nil {
+				if err := run.onPending(ar.ID); err != nil {
+					return r.failure("failed", "progress_failed", "", err)
+				}
+			}
+			ar, err = waitForApproval(approvalCtx, api, ar, run.timeout, run.progress)
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					return r.failure("cancelled", "cancelled", "", err)
+				}
+				if ExitCode(err) == ExitCodeTimeout {
+					return r.failure("timeout", "approval_timeout", "Check the request ID for the final Broker decision.", err)
+				}
+				return r.failure("failed", "wait_failed", "", err)
+			}
+			r = receiptFor(ar)
+		} else if ar.ApprovalSource == "lease_reuse" && ar.Grant != nil {
+			_, _ = fmt.Fprintf(run.progress, "goatwarden: access request %s approved via active lease %s (remaining before redeem: %d/%d, expires %s)\n",
+				ar.ID, ar.Grant.ID, ar.Grant.RemainingUses, ar.Grant.MaxUses, ar.Grant.ExpiresAt.UTC().Format(time.RFC3339))
 		}
-	}
-	values, err := api.RedeemAccessRequest(ctx, ar.ID)
-	if err != nil {
-		return r.failure("failed", "redeem_failed", "", err)
+		if ar.Status != "approved" {
+			err = handleTerminalDecision(ar, run.progress)
+			switch ar.Status {
+			case "denied":
+				return r.failure("denied", "approver_denied", "Review the decision note and risk reasons with the Approver.", err)
+			case "expired":
+				return r.failure("expired", "request_expired", "Resubmit when an Approver is available.", err)
+			default:
+				return r.failure(ar.Status, "unexpected_status", "", err)
+			}
+		}
+		values, err = api.RedeemAccessRequest(approvalCtx, ar.ID)
+		if errors.Is(err, errReapprovalRequired) {
+			ar, err = api.GetAccessRequest(approvalCtx, r.RequestID, 0)
+			if err == nil {
+				continue
+			}
+		}
+		if errors.Is(err, errPolicyDenied) {
+			return r.failure("denied", "policy_denied", "Review the current policy with the Approver.", &ExitError{Code: ExitCodeDenied, Err: err})
+		}
+		if err != nil {
+			return r.failure("failed", "redeem_failed", "", err)
+		}
+		break
 	}
 
 	out, errOut := cappedBuffer{limit: run.captureLimit}, cappedBuffer{limit: run.captureLimit}

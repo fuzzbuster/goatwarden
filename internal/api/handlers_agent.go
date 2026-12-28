@@ -140,6 +140,10 @@ func (s *Server) handleRedeemRequest(c echo.Context) error {
 			return writeError(c, http.StatusBadRequest, "invalid_request", "invalid access request")
 		case errors.Is(err, broker.ErrNotFound):
 			return writeError(c, http.StatusNotFound, "not_found", "access request not found")
+		case errors.Is(err, broker.ErrPolicyDenied):
+			return c.JSON(http.StatusForbidden, apiError{Error: "policy_denied", Message: err.Error(), RequestID: reqID})
+		case errors.Is(err, broker.ErrReapprovalRequired):
+			return c.JSON(http.StatusConflict, apiError{Error: "reapproval_required", Message: err.Error(), RequestID: reqID})
 		case errors.Is(err, broker.ErrGrantNotRedeemable):
 			return writeError(c, http.StatusConflict, "grant_not_redeemable", "grant is not redeemable")
 		case errors.Is(err, broker.ErrProviderFailed):

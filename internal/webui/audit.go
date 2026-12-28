@@ -61,6 +61,8 @@ var knownAuditEventTypes = append([]string{
 	broker.AuditEventRequestLeaseApproved,
 	broker.AuditEventRequestDenied,
 	broker.AuditEventRequestExpired,
+	broker.AuditEventReapprovalRequired,
+	broker.AuditEventRedemptionDenied,
 	broker.AuditEventGrantRedeemed,
 	broker.AuditEventGrantRevoked,
 	broker.AuditEventCommandCompleted,

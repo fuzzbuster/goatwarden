@@ -33,6 +33,7 @@ type Repository interface {
 		note *string,
 		now time.Time,
 	) (bool, error)
+	CASReopenPolicyApproval(ctx context.Context, id string) (bool, error)
 	CASConsumeAccessRequest(ctx context.Context, id string) (bool, error)
 	CASMarkAccessRequestCompleted(ctx context.Context, id, agentID string, completedAt time.Time) (bool, error)
 

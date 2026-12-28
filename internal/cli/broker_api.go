@@ -29,10 +29,11 @@ const (
 )
 
 var (
-	errPolicyDenied   = errors.New("access request denied by policy")
-	errRateLimited    = errors.New("rate limit exceeded")
-	errTooManyPending = errors.New("too many pending access requests")
-	errSSEFallback    = errors.New("sse unavailable; fall back to long-polling")
+	errPolicyDenied       = errors.New("access request denied by policy")
+	errReapprovalRequired = errors.New("access request requires human reapproval")
+	errRateLimited        = errors.New("rate limit exceeded")
+	errTooManyPending     = errors.New("too many pending access requests")
+	errSSEFallback        = errors.New("sse unavailable; fall back to long-polling")
 )
 
 type agentConnFlags struct {
@@ -415,6 +416,12 @@ func (a *brokerAPI) RedeemAccessRequest(ctx context.Context, requestID string) (
 		Post("/v1/requests/{id}/redeem")
 	if err != nil {
 		return nil, fmt.Errorf("redeem grant for access request %s: %w", requestID, err)
+	}
+	if resp.StatusCode() == http.StatusConflict && errResp.Error == "reapproval_required" {
+		return nil, errReapprovalRequired
+	}
+	if resp.StatusCode() == http.StatusForbidden && errResp.Error == "policy_denied" {
+		return nil, errPolicyDenied
 	}
 	if resp.StatusCode() != http.StatusOK {
 		return nil, errors.New(errResp.format(resp.StatusCode()))

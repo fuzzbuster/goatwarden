@@ -10,14 +10,16 @@ import (
 )
 
 const (
-	AuditEventAgentCreated        = "agent.created"
-	AuditEventAgentRevoked        = "agent.revoked"
+	AuditEventAgentCreated         = "agent.created"
+	AuditEventAgentRevoked         = "agent.revoked"
 	AuditEventRequestCreated       = "request.created"
 	AuditEventRequestAutoApproved  = "request.auto_approved"
 	AuditEventRequestLeaseApproved = "request.lease_approved"
 	AuditEventRequestApproved      = "request.approved"
 	AuditEventRequestDenied        = "request.denied"
 	AuditEventRequestExpired       = "request.expired"
+	AuditEventReapprovalRequired   = "request.reapproval_required"
+	AuditEventRedemptionDenied     = "grant.redemption_denied"
 	AuditEventGrantRedeemed        = "grant.redeemed"
 	AuditEventGrantRevoked         = "grant.revoked"
 	AuditEventCommandCompleted     = "command.completed"

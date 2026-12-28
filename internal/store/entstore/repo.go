@@ -184,7 +184,7 @@ func (r *repo) GetAccessRequest(ctx context.Context, id string) (*store.AccessRe
 		Where(accessrequest.IDEQ(id)).
 		WithAgent().
 		WithGrants(func(gq *ent.GrantQuery) {
-			gq.Order(ent.Desc(grant.FieldCreatedAt))
+			gq.Order(latestIssuedGrant)
 		}).
 		Only(ctx)
 	if err != nil {
@@ -208,7 +208,7 @@ func (r *repo) GetOwnedAccessRequest(ctx context.Context, id, agentID string) (*
 		).
 		WithAgent().
 		WithGrants(func(gq *ent.GrantQuery) {
-			gq.Order(ent.Desc(grant.FieldCreatedAt))
+			gq.Order(latestIssuedGrant)
 		}).
 		Only(ctx)
 	if err != nil {
@@ -283,7 +283,7 @@ func (r *repo) ListAccessRequests(ctx context.Context, status *store.AccessReque
 	q := r.accessRequests.Query().
 		WithAgent().
 		WithGrants(func(gq *ent.GrantQuery) {
-			gq.Order(ent.Desc(grant.FieldCreatedAt))
+			gq.Order(latestIssuedGrant)
 		})
 	if status != nil {
 		q = q.Where(accessrequest.StatusEQ(accessrequest.Status(*status)))
@@ -474,6 +474,17 @@ func (r *repo) CASDecideAccessRequest(
 	return affected == 1, err
 }
 
+func (r *repo) CASReopenPolicyApproval(ctx context.Context, id string) (bool, error) {
+	res, err := r.sqlExec.ExecContext(ctx, `UPDATE access_requests SET status = 'pending',
+		approval_source = '', approver_id = NULL, decided_at = NULL, decision_note = NULL
+		WHERE id = ? AND status = 'approved' AND approval_source = 'policy'`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func (r *repo) CASConsumeAccessRequest(ctx context.Context, id string) (bool, error) {
 	affected, err := r.accessRequests.Update().
 		Where(
@@ -545,12 +556,18 @@ func (r *repo) GetGrantByID(ctx context.Context, grantID string) (*store.Grant, 
 	return g, nil
 }
 
+// Issuance transactions are serialized. Row order also distinguishes two decisions
+// at the same clock tick, or separated by a backwards clock adjustment.
+func latestIssuedGrant(s *entsql.Selector) {
+	s.OrderBy(entsql.Desc(s.C("rowid")))
+}
+
 func (r *repo) GetLatestGrantForRequest(ctx context.Context, requestID, agentID string) (*store.Grant, error) {
 	q := r.grants.Query().Where(grant.RequestIDEQ(requestID)).WithAgent()
 	if agentID != "" {
 		q = q.Where(grant.AgentIDEQ(agentID))
 	}
-	row, err := q.Order(ent.Desc(grant.FieldCreatedAt)).First(ctx)
+	row, err := q.Order(latestIssuedGrant).First(ctx)
 	if err != nil {
 		if ent.IsNotFound(err) {
 			return nil, store.ErrNotFound
@@ -894,6 +911,11 @@ func (r *repo) QueryAuditEvents(ctx context.Context, filter store.AuditQueryFilt
 		q = q.Where(auditevent.CreatedAtLTE(filter.To.UTC()))
 	}
 
+	tieBreak := ent.Desc(auditevent.FieldID)
+	if filter.RequestID != "" {
+		// Decisions under one request must keep issuance order at equal timestamps.
+		tieBreak = func(s *entsql.Selector) { s.OrderBy(entsql.Desc(s.C("seq"))) }
+	}
 	exactRef := filter.SecretRef != "" && !strings.Contains(filter.SecretRef, "*")
 	if exactRef {
 		ref := filter.SecretRef
@@ -913,7 +935,7 @@ func (r *repo) QueryAuditEvents(ctx context.Context, filter store.AuditQueryFilt
 			return &store.AuditQueryResult{Events: []*store.AuditEvent{}, Total: total}, nil
 		}
 		rows, err := q.
-			Order(ent.Desc(auditevent.FieldCreatedAt), ent.Desc(auditevent.FieldID)).
+			Order(ent.Desc(auditevent.FieldCreatedAt), tieBreak).
 			Limit(filter.Limit).
 			Offset(filter.Offset).
 			All(ctx)
@@ -950,7 +972,7 @@ func (r *repo) QueryAuditEvents(ctx context.Context, filter store.AuditQueryFilt
 	}
 
 	allRows, err := q.
-		Order(ent.Desc(auditevent.FieldCreatedAt), ent.Desc(auditevent.FieldID)).
+		Order(ent.Desc(auditevent.FieldCreatedAt), tieBreak).
 		All(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("query audit events: %w", err)
