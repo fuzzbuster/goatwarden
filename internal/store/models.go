@@ -21,6 +21,15 @@ const (
 	AccessRequestStatusConsumed AccessRequestStatus = "consumed"
 )
 
+// ApprovalSource records why this request was approved, independently of Grant mode.
+type ApprovalSource string
+
+const (
+	ApprovalHuman      ApprovalSource = "human"
+	ApprovalPolicy     ApprovalSource = "policy"
+	ApprovalLeaseReuse ApprovalSource = "lease_reuse"
+)
+
 // GrantMode identifies whether a Grant is single-use (one_shot) or time-bounded reusable (lease).
 type GrantMode string
 
@@ -77,6 +86,7 @@ type AccessRequest struct {
 	Action         *string
 	Reason         *string
 	Status         AccessRequestStatus
+	ApprovalSource ApprovalSource
 	ApproverID     *string
 	DecisionNote   *string
 	ClientIP       string
@@ -150,6 +160,7 @@ type CreateAccessRequestParams struct {
 	Action         *string
 	Reason         *string
 	Status         AccessRequestStatus
+	ApprovalSource ApprovalSource
 	ApproverID     *string
 	ClientIP       string
 	RiskLevel      string

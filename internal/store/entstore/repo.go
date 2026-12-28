@@ -168,12 +168,13 @@ func (r *repo) CreateAccessRequest(ctx context.Context, p store.CreateAccessRequ
 	}
 	if _, err := r.sqlExec.ExecContext(
 		ctx,
-		`UPDATE access_requests SET matched_grant_id = ?, risk_level = ?, risk_reasons = ? WHERE id = ?`,
-		matchedGrantArg, riskLevel, string(reasonsJSON), ar.ID,
+		`UPDATE access_requests SET matched_grant_id = ?, risk_level = ?, risk_reasons = ?, approval_source = ? WHERE id = ?`,
+		matchedGrantArg, riskLevel, string(reasonsJSON), p.ApprovalSource, ar.ID,
 	); err != nil {
 		return nil, fmt.Errorf("set access request extras: %w", err)
 	}
 	ar.RiskLevel = riskLevel
+	ar.ApprovalSource = p.ApprovalSource
 	ar.RiskReasons = append([]string(nil), p.RiskReasons...)
 	return ar, nil
 }
@@ -232,9 +233,9 @@ func (r *repo) populateRequestExtras(ctx context.Context, ar *store.AccessReques
 	)
 	if err := r.sqlExec.QueryRowContext(
 		ctx,
-		`SELECT completed_at, matched_grant_id, risk_level, risk_reasons FROM access_requests WHERE id = ?`,
+		`SELECT completed_at, matched_grant_id, risk_level, risk_reasons, approval_source FROM access_requests WHERE id = ?`,
 		ar.ID,
-	).Scan(&completedRaw, &matchedGrant, &riskLevel, &riskReasons); err != nil {
+	).Scan(&completedRaw, &matchedGrant, &riskLevel, &riskReasons, &ar.ApprovalSource); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -315,7 +316,7 @@ func (r *repo) populateRequestListExtras(ctx context.Context, requests []*store.
 			args[i] = ar.ID
 			byID[ar.ID] = ar
 		}
-		query := `SELECT id, completed_at, matched_grant_id, risk_level, risk_reasons FROM access_requests WHERE id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",") + `)`
+		query := `SELECT id, completed_at, matched_grant_id, risk_level, risk_reasons, approval_source FROM access_requests WHERE id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",") + `)`
 		rows, err := r.sqlExec.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
@@ -328,11 +329,13 @@ func (r *repo) populateRequestListExtras(ctx context.Context, requests []*store.
 				riskLevel    sql.NullString
 				riskReasons  sql.NullString
 			)
-			if err := rows.Scan(&id, &completedRaw, &matchedGrant, &riskLevel, &riskReasons); err != nil {
+			var source store.ApprovalSource
+			if err := rows.Scan(&id, &completedRaw, &matchedGrant, &riskLevel, &riskReasons, &source); err != nil {
 				_ = rows.Close()
 				return err
 			}
 			ar := byID[id]
+			ar.ApprovalSource = source
 			loaded[id] = true
 			applyRequestExtras(ar, completedRaw, matchedGrant, riskLevel, riskReasons)
 		}
@@ -449,23 +452,26 @@ func (r *repo) CASDecideAccessRequest(
 	note *string,
 	now time.Time,
 ) (bool, error) {
-	upd := r.accessRequests.Update().
-		Where(
-			accessrequest.IDEQ(id),
-			accessrequest.StatusEQ(accessrequest.StatusPending),
-			accessrequest.ExpiresAtGT(now),
-		).
-		SetStatus(accessrequest.Status(targetStatus)).
-		SetApproverID(approverID).
-		SetDecidedAt(now)
-	if note != nil && *note != "" {
-		upd.SetDecisionNote(*note)
+	if err := accessrequest.StatusValidator(accessrequest.Status(targetStatus)); err != nil {
+		return false, err
 	}
-	affected, err := upd.Save(ctx)
+	var source store.ApprovalSource
+	if targetStatus == store.AccessRequestStatusApproved {
+		source = store.ApprovalHuman
+	}
+	var decisionNote *string
+	if note != nil && *note != "" {
+		decisionNote = note
+	}
+	res, err := r.sqlExec.ExecContext(ctx, `UPDATE access_requests
+		SET status = ?, approver_id = ?, decided_at = ?, decision_note = COALESCE(?, decision_note), approval_source = ?
+		WHERE id = ? AND status = 'pending' AND expires_at > ?`,
+		targetStatus, approverID, now.UTC(), decisionNote, source, id, now.UTC())
 	if err != nil {
 		return false, err
 	}
-	return affected == 1, nil
+	affected, err := res.RowsAffected()
+	return affected == 1, err
 }
 
 func (r *repo) CASConsumeAccessRequest(ctx context.Context, id string) (bool, error) {

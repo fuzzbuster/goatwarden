@@ -97,7 +97,7 @@ func (s *Service) expireRequestIfDue(ctx context.Context, reqID string, now time
 		}); err != nil {
 			return fmt.Errorf("record request.expired audit event: %w", err)
 		}
-		v := toAccessRequestView(ar, ar.Agent, ar.LatestGrant)
+		v := s.requestView(ar, nil)
 		expiredView = &v
 		return nil
 	})
@@ -152,15 +152,7 @@ func (s *Service) ListApprovals(ctx context.Context, status string) ([]AccessReq
 
 	out := make([]AccessRequestView, 0, len(rows))
 	for _, ar := range rows {
-		view := toAccessRequestView(ar, ar.Agent, ar.LatestGrant)
-		if ar.Status == store.AccessRequestStatusPending {
-			allowLease, maxLeaseTTL := s.evaluateRequestLeasePolicy(ar)
-			view.AllowLease = allowLease
-			if allowLease && maxLeaseTTL > 0 {
-				view.MaxLeaseTTLSeconds = int(maxLeaseTTL.Seconds())
-			}
-		}
-		out = append(out, view)
+		out = append(out, s.requestView(ar, nil))
 	}
 	return out, nil
 }
@@ -185,14 +177,7 @@ func (s *Service) GetApproval(ctx context.Context, requestID string) (*AccessReq
 		return nil, fmt.Errorf("get approval %s: %w", requestID, err)
 	}
 
-	view := toAccessRequestView(ar, ar.Agent, ar.LatestGrant)
-	if ar.Status == store.AccessRequestStatusPending {
-		allowLease, maxLeaseTTL := s.evaluateRequestLeasePolicy(ar)
-		view.AllowLease = allowLease
-		if allowLease && maxLeaseTTL > 0 {
-			view.MaxLeaseTTLSeconds = int(maxLeaseTTL.Seconds())
-		}
-	}
+	view := s.requestView(ar, nil)
 	return &view, nil
 }
 
@@ -301,7 +286,7 @@ func (s *Service) decideRequest(ctx context.Context, requestID, approverID, note
 			}
 
 			if grantMode == string(store.GrantModeLease) {
-				allowLease, capTTL := s.evaluateRequestLeasePolicy(ar)
+				allowLease, capTTL := s.leaseEligibility(s.evaluateStoredRequest(ar))
 				if !allowLease {
 					return fmt.Errorf("%w: policy forbids lease grants for this access request", ErrInvalidInput)
 				}
@@ -389,7 +374,8 @@ func (s *Service) decideRequest(ctx context.Context, requestID, approverID, note
 		Status:    string(targetStatus),
 		Timestamp: now,
 	})
-	view := toAccessRequestView(decidedAR, decidedAR.Agent, createdGrant)
+	decidedAR.LatestGrant = createdGrant
+	view := s.requestView(decidedAR, nil)
 	s.dispatchTerminalHooks(view)
 	return &view, nil
 }

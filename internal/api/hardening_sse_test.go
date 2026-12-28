@@ -369,6 +369,9 @@ func TestAgentRequestSSEAndApproverQueueSSE(t *testing.T) {
 	if err := json.Unmarshal([]byte(firstFrame.Data), &firstView); err != nil || firstView.Status != "pending" {
 		t.Fatalf("expected pending initial SSE view, got %+v (err=%v)", firstView, err)
 	}
+	if !firstView.AllowLease || firstView.AllowLease != pending.AllowLease || firstView.MaxLeaseTTLSeconds != pending.MaxLeaseTTLSeconds {
+		t.Fatalf("pending SSE differs from creation: created=%+v stream=%+v", pending, firstView)
+	}
 
 	// 4. Approve the request -> Agent SSE receives approved snapshot and closes; Approver SSE receives request.approved.
 	resp, body := h.doJSON(http.MethodPost, "/v1/approvals/"+pending.ID+"/approve", testApproverToken, map[string]any{"note": "approved via test"})
@@ -383,6 +386,9 @@ func TestAgentRequestSSEAndApproverQueueSSE(t *testing.T) {
 	var secondView broker.AccessRequestView
 	if err := json.Unmarshal([]byte(secondFrame.Data), &secondView); err != nil || secondView.Status != "approved" {
 		t.Fatalf("expected approved SSE view, got %+v (err=%v)", secondView, err)
+	}
+	if secondView.ApprovalSource != "human" || secondView.Grant == nil || secondView.Grant.Mode != "one_shot" {
+		t.Fatalf("approved SSE lost decision source or grant mode: %+v", secondView)
 	}
 	// Stream should close cleanly after terminal transition.
 	if _, err := readSSEFrame(agentReader); err != io.EOF {

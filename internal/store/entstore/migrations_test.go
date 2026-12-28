@@ -1,6 +1,56 @@
 package entstore
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/goatwarden/goatwarden/internal/store"
+)
+
+func TestApprovalSourceBackfilledFromRecordedDecisions(t *testing.T) {
+	st, _ := newRequestListStore(t)
+	ctx := t.Context()
+	agent := requestListAgent(t, st.sqlDB)
+	requestListExec(t, st.sqlDB, "ALTER TABLE access_requests DROP COLUMN approval_source")
+	requestListExec(t, st.sqlDB, "DELETE FROM schema_migrations WHERE version = 6")
+
+	matched := "original-lease"
+	for _, tc := range []struct {
+		id     string
+		status store.AccessRequestStatus
+		match  *string
+	}{
+		{"human-with-reserved-looking-name", store.AccessRequestStatusApproved, nil},
+		{"automatic", store.AccessRequestStatusConsumed, nil},
+		{"reuse", store.AccessRequestStatusConsumed, &matched},
+		{"pending", store.AccessRequestStatusPending, nil},
+	} {
+		requestListInsert(t, st.sqlDB, agent, tc.id, tc.status, "low", "[]", tc.match)
+	}
+	requestListExec(t, st.sqlDB, "UPDATE access_requests SET approver_id = 'system:policy' WHERE status <> 'pending'")
+	id := "human-with-reserved-looking-name"
+	if _, err := st.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+		ID: "human-decision", EventType: "request.approved", ActorType: store.AuditActorTypeApprover,
+		ActorID: "system:policy", RequestID: &id, CreatedAt: requestListNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runMigrations(ctx, st.sqlDB, st.client); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]store.ApprovalSource{
+		id: store.ApprovalHuman, "automatic": store.ApprovalPolicy, "reuse": store.ApprovalLeaseReuse, "pending": "",
+	}
+	rows, err := st.ListAccessRequests(ctx, nil)
+	if err != nil || len(rows) != len(want) {
+		t.Fatalf("list after migration: %d rows, %v", len(rows), err)
+	}
+	for _, row := range rows {
+		detail, err := st.GetAccessRequest(ctx, row.ID)
+		if err != nil || detail.ApprovalSource != want[row.ID] || row.ApprovalSource != detail.ApprovalSource {
+			t.Fatalf("inconsistent migrated source for %s: list=%q detail=%+v err=%v", row.ID, row.ApprovalSource, detail, err)
+		}
+	}
+}
 
 func TestSQLMigrationFailureRollsBackSchemaAndVersion(t *testing.T) {
 	st, _ := newRequestListStore(t)

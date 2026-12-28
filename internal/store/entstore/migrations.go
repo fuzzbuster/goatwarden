@@ -21,6 +21,9 @@ type schemaMigration struct {
 //go:embed 0005_audit_secret_ref_index.sql
 var auditSecretRefIndexSQL string
 
+//go:embed 0006_request_approval_source.sql
+var requestApprovalSourceSQL string
+
 // schemaMigrations lists all ordered, versioned schema migrations.
 // Version 1 adopts both fresh databases and legacy MVP databases previously
 // bootstrapped by ent's Schema.Create; subsequent schema changes append
@@ -52,6 +55,11 @@ var schemaMigrations = []schemaMigration{
 		Version: 5,
 		Name:    "0005_audit_secret_ref_index",
 		SQL:     auditSecretRefIndexSQL,
+	},
+	{
+		Version: 6,
+		Name:    "0006_request_approval_source",
+		SQL:     requestApprovalSourceSQL,
 	},
 }
 

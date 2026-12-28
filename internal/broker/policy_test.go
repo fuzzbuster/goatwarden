@@ -63,8 +63,8 @@ func TestServiceUsesCompletePolicyResult(t *testing.T) {
 				SecretRefs: []string{"prod/KEY"}, Mode: policy.ModeCLI, Command: []string{"psql"}, ClientIP: "127.0.0.1",
 			})
 			if tc.result.Decision == policy.DecisionDeny {
-				if !errors.Is(err, broker.ErrPolicyDenied) || req != nil {
-					t.Fatalf("CreateRequest = %+v, %v, want ErrPolicyDenied and no request", req, err)
+				if !errors.Is(err, broker.ErrPolicyDenied) || req == nil || req.ID == "" || req.Status != "denied" || req.Grant != nil {
+					t.Fatalf("CreateRequest = %+v, %v, want a traceable denial without a grant", req, err)
 				}
 				return
 			}

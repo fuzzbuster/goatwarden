@@ -192,7 +192,7 @@ func TestApproverRESTListInspectApproveDenyAndNotifierHook(t *testing.T) {
 	}
 
 	// Denied and auto-approved requests must NOT invoke PendingNotifier.
-	resp, _ := h.doJSON(http.MethodPost, "/v1/requests", agentKey, map[string]any{
+	resp, refusal := h.doJSON(http.MethodPost, "/v1/requests", agentKey, map[string]any{
 		"secret_refs": []string{"prod/ROOT_KEY"},
 		"mode":        "api",
 		"action":      "touch root",
@@ -381,8 +381,18 @@ func TestApproverRESTListInspectApproveDenyAndNotifierHook(t *testing.T) {
 	if err := json.Unmarshal(body, &listResp); err != nil {
 		t.Fatalf("unmarshal denied list: %v", err)
 	}
-	if len(listResp.Approvals) != 1 || listResp.Approvals[0].ID != pending2.ID {
-		t.Fatalf("expected denied list to contain %s, got %+v", pending2.ID, listResp.Approvals)
+	var policyDenial struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(refusal, &policyDenial); err != nil || policyDenial.RequestID == "" {
+		t.Fatalf("policy denial missing request ID: %s", refusal)
+	}
+	deniedIDs := make([]string, 0, len(listResp.Approvals))
+	for _, item := range listResp.Approvals {
+		deniedIDs = append(deniedIDs, item.ID)
+	}
+	if len(deniedIDs) != 2 || !slices.Contains(deniedIDs, pending2.ID) || !slices.Contains(deniedIDs, policyDenial.RequestID) {
+		t.Fatalf("expected both policy and human denials in history, got %v", deniedIDs)
 	}
 
 	resp, body = h.doJSON(http.MethodGet, "/v1/approvals?status=consumed", testApproverToken, nil)
@@ -1139,8 +1149,3 @@ func TestAuditEventAPIAllLifecycleTransitionsFilteringAndPagination(t *testing.T
 
 	h.assertZeroPlaintextInSQLite(stripeSecret, dbSecret, redisSecret, "root_secret_never_disclosed")
 }
-
-
-
-
-

@@ -58,27 +58,28 @@ type GrantSummary struct {
 
 // AccessRequestView is the public JSON and domain view of an Access Request.
 type AccessRequestView struct {
-	ID                 string        `json:"id"`
-	AgentID            string        `json:"agent_id"`
-	AgentName          string        `json:"agent_name,omitempty"`
-	AgentTags          []string      `json:"agent_tags,omitempty"`
-	SecretRefs         []string      `json:"secret_refs"`
-	Mode               string        `json:"mode"`
-	Command            []string      `json:"command,omitempty"`
-	Action             *string       `json:"action,omitempty"`
-	Reason             *string       `json:"reason,omitempty"`
-	Status             string        `json:"status"`
-	ApproverID         *string       `json:"approver_id,omitempty"`
-	DecisionNote       *string       `json:"decision_note,omitempty"`
-	ClientIP           string        `json:"client_ip"`
-	RiskLevel          string        `json:"risk_level,omitempty"`
-	RiskReasons        []string      `json:"risk_reasons,omitempty"`
-	AllowLease         bool          `json:"allow_lease,omitempty"`
-	MaxLeaseTTLSeconds int           `json:"max_lease_ttl_seconds,omitempty"`
-	ExpiresAt          time.Time     `json:"expires_at"`
-	DecidedAt          *time.Time    `json:"decided_at,omitempty"`
-	CreatedAt          time.Time     `json:"created_at"`
-	Grant              *GrantSummary `json:"grant,omitempty"`
+	ID                 string               `json:"id"`
+	AgentID            string               `json:"agent_id"`
+	AgentName          string               `json:"agent_name,omitempty"`
+	AgentTags          []string             `json:"agent_tags,omitempty"`
+	SecretRefs         []string             `json:"secret_refs"`
+	Mode               string               `json:"mode"`
+	Command            []string             `json:"command,omitempty"`
+	Action             *string              `json:"action,omitempty"`
+	Reason             *string              `json:"reason,omitempty"`
+	Status             string               `json:"status"`
+	ApprovalSource     store.ApprovalSource `json:"approval_source,omitempty"`
+	ApproverID         *string              `json:"approver_id,omitempty"`
+	DecisionNote       *string              `json:"decision_note,omitempty"`
+	ClientIP           string               `json:"client_ip"`
+	RiskLevel          string               `json:"risk_level,omitempty"`
+	RiskReasons        []string             `json:"risk_reasons,omitempty"`
+	AllowLease         bool                 `json:"allow_lease,omitempty"`
+	MaxLeaseTTLSeconds int                  `json:"max_lease_ttl_seconds,omitempty"`
+	ExpiresAt          time.Time            `json:"expires_at"`
+	DecidedAt          *time.Time           `json:"decided_at,omitempty"`
+	CreatedAt          time.Time            `json:"created_at"`
+	Grant              *GrantSummary        `json:"grant,omitempty"`
 }
 
 // CreateRequest evaluates Policy Rules for an Agent's Access Request, persists
@@ -134,10 +135,7 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		RiskLevel:  riskLevelStr,
 	})
 	decision := evalRes.Decision
-	effectiveMaxLeaseTTL := s.leaseMaxTTL
-	if evalRes.MaxLeaseTTL > 0 && (effectiveMaxLeaseTTL == 0 || evalRes.MaxLeaseTTL < effectiveMaxLeaseTTL) {
-		effectiveMaxLeaseTTL = evalRes.MaxLeaseTTL
-	}
+	_, effectiveMaxLeaseTTL := s.leaseEligibility(evalRes)
 
 	cmdOrAction := formatCommandOrAction(input.Mode, input.Command, input.Action)
 	var reasonPtr *string
@@ -145,34 +143,6 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		reasonPtr = &r
 	}
 	clientIP := input.ClientIP
-
-	if decision == policy.DecisionDeny {
-		decisionStr := string(policy.DecisionDeny)
-		denyMeta := map[string]any{
-			"agent_id":   ag.ID,
-			"agent_name": ag.Name,
-			"risk_level": riskLevelStr,
-		}
-		if len(assessment.Reasons) > 0 {
-			denyMeta["risk_reasons"] = assessment.Reasons
-		}
-		if _, err := s.store.CreateAuditEvent(ctx, store.CreateAuditEventParams{
-			ID:              uuid.NewString(),
-			EventType:       AuditEventRequestDenied,
-			ActorType:       store.AuditActorTypeSystem,
-			ActorID:         "policy",
-			SecretRefs:      input.SecretRefs,
-			CommandOrAction: &cmdOrAction,
-			Reason:          reasonPtr,
-			Decision:        &decisionStr,
-			ClientIP:        &clientIP,
-			Metadata:        denyMeta,
-			CreatedAt:       now,
-		}); err != nil {
-			s.logger.Error("record request.denied audit event failed", "error", err)
-		}
-		return nil, ErrPolicyDenied
-	}
 
 	var (
 		createdAR    *store.AccessRequest
@@ -235,10 +205,16 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 			params.Action = &act
 		}
 		switch {
+		case decision == policy.DecisionDeny:
+			sysApprover := "system:policy"
+			params.Status = store.AccessRequestStatusDenied
+			params.ApproverID = &sysApprover
+			params.DecidedAt = &now
 		case decision == policy.DecisionAutoApprove:
 			sysApprover := "system:policy"
 			decidedAt := now
 			params.Status = store.AccessRequestStatusApproved
+			params.ApprovalSource = store.ApprovalPolicy
 			params.ApproverID = &sysApprover
 			params.DecidedAt = &decidedAt
 		case matchedLease != nil:
@@ -249,6 +225,7 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 			params.ApproverID = &leaseApprover
 			params.DecidedAt = &decidedAt
 			params.MatchedGrantID = &leaseID
+			params.ApprovalSource = store.ApprovalLeaseReuse
 		default:
 			params.Status = store.AccessRequestStatusPending
 		}
@@ -267,7 +244,7 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		if len(assessment.Reasons) > 0 {
 			createdMeta["risk_reasons"] = assessment.Reasons
 		}
-		if _, err := tx.CreateAuditEvent(ctx, store.CreateAuditEventParams{
+		event := store.CreateAuditEventParams{
 			ID:              uuid.NewString(),
 			EventType:       AuditEventRequestCreated,
 			ActorType:       store.AuditActorTypeAgent,
@@ -279,8 +256,16 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 			ClientIP:        &clientIP,
 			Metadata:        createdMeta,
 			CreatedAt:       now,
-		}); err != nil {
-			return fmt.Errorf("record request.created audit event: %w", err)
+		}
+		if decision == policy.DecisionDeny {
+			denied := string(decision)
+			event.EventType = AuditEventRequestDenied
+			event.ActorType = store.AuditActorTypeSystem
+			event.ActorID = "policy"
+			event.Decision = &denied
+		}
+		if _, err := tx.CreateAuditEvent(ctx, event); err != nil {
+			return fmt.Errorf("record %s audit event: %w", event.EventType, err)
 		}
 
 		if matchedLease != nil {
@@ -381,12 +366,11 @@ func (s *Service) CreateRequest(ctx context.Context, ag *store.Agent, input Crea
 		}
 	}
 
-	view := toAccessRequestView(createdAR, ag, createdGrant)
-	if createdAR.Status == store.AccessRequestStatusPending {
-		view.AllowLease = evalRes.AllowLease
-		if evalRes.AllowLease && effectiveMaxLeaseTTL > 0 {
-			view.MaxLeaseTTLSeconds = int(effectiveMaxLeaseTTL.Seconds())
-		}
+	createdAR.Agent = ag
+	createdAR.LatestGrant = createdGrant
+	view := s.requestView(createdAR, &evalRes)
+	if decision == policy.DecisionDeny {
+		return &view, ErrPolicyDenied
 	}
 	return &view, nil
 }
@@ -476,7 +460,10 @@ func (s *Service) loadOwnedAccessRequest(ctx context.Context, reqID string, ag *
 		}
 	}
 
-	return toAccessRequestView(ar, ag, ar.LatestGrant), ar.Status, ar.ExpiresAt, nil
+	if ar.Agent == nil {
+		ar.Agent = ag
+	}
+	return s.requestView(ar, nil), ar.Status, ar.ExpiresAt, nil
 }
 
 // WatchRequest streams the initial AccessRequestView snapshot and subsequent
@@ -717,38 +704,44 @@ func formatCommandOrAction(mode string, command []string, action string) string 
 	return action
 }
 
-func toAccessRequestView(ar *store.AccessRequest, ag *store.Agent, g *store.Grant) AccessRequestView {
+// requestView builds every Agent and Approver representation, including SSE.
+// On creation we already have the policy decision for this exact request.
+func (s *Service) requestView(ar *store.AccessRequest, evaluated *policy.EvalResult) AccessRequestView {
 	resp := AccessRequestView{
-		ID:           ar.ID,
-		AgentID:      ar.AgentID,
-		SecretRefs:   ar.SecretRefs,
-		Mode:         string(ar.Mode),
-		Command:      ar.Command,
-		Action:       ar.Action,
-		Reason:       ar.Reason,
-		Status:       string(ar.Status),
-		ApproverID:   ar.ApproverID,
-		DecisionNote: ar.DecisionNote,
-		ClientIP:     ar.ClientIP,
-		RiskLevel:    ar.RiskLevel,
-		RiskReasons:  append([]string(nil), ar.RiskReasons...),
-		ExpiresAt:    ar.ExpiresAt,
-		DecidedAt:    ar.DecidedAt,
-		CreatedAt:    ar.CreatedAt,
+		ID:             ar.ID,
+		AgentID:        ar.AgentID,
+		SecretRefs:     ar.SecretRefs,
+		Mode:           string(ar.Mode),
+		Command:        ar.Command,
+		Action:         ar.Action,
+		Reason:         ar.Reason,
+		Status:         string(ar.Status),
+		ApprovalSource: ar.ApprovalSource,
+		ApproverID:     ar.ApproverID,
+		DecisionNote:   ar.DecisionNote,
+		ClientIP:       ar.ClientIP,
+		RiskLevel:      ar.RiskLevel,
+		RiskReasons:    append([]string(nil), ar.RiskReasons...),
+		ExpiresAt:      ar.ExpiresAt,
+		DecidedAt:      ar.DecidedAt,
+		CreatedAt:      ar.CreatedAt,
 	}
-	if ag == nil {
-		ag = ar.Agent
+	if ar.Status == store.AccessRequestStatusPending {
+		if evaluated == nil {
+			result := s.evaluateStoredRequest(ar)
+			evaluated = &result
+		}
+		allow, maxTTL := s.leaseEligibility(*evaluated)
+		resp.AllowLease = allow
+		resp.MaxLeaseTTLSeconds = int(maxTTL.Seconds())
 	}
-	if ag != nil {
+	if ag := ar.Agent; ag != nil {
 		resp.AgentName = ag.Name
 		if len(ag.Tags) > 0 {
 			resp.AgentTags = ag.Tags
 		}
 	}
-	if g == nil {
-		g = ar.LatestGrant
-	}
-	if g != nil {
+	if g := ar.LatestGrant; g != nil {
 		resp.Grant = &GrantSummary{
 			ID:                  g.ID,
 			Mode:                string(g.Mode),

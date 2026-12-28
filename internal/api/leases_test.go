@@ -125,6 +125,17 @@ policy:
 	if req1.Status != "pending" || !req1.AllowLease || req1.MaxLeaseTTLSeconds != 600 {
 		t.Fatalf("expected pending with allow_lease=true max_lease_ttl_seconds=600, got %+v", req1)
 	}
+	for _, check := range []struct{ path, token string }{
+		{"/v1/requests/", agentKey},
+		{"/v1/approvals/", testApproverToken},
+	} {
+		res, raw := h.doJSON(http.MethodGet, check.path+req1.ID, check.token, nil)
+		var view broker.AccessRequestView
+		if err := json.Unmarshal(raw, &view); err != nil || res.StatusCode != http.StatusOK ||
+			view.Status != req1.Status || view.AllowLease != req1.AllowLease || view.MaxLeaseTTLSeconds != req1.MaxLeaseTTLSeconds {
+			t.Fatalf("%s lost lease eligibility: %s", check.path, raw)
+		}
+	}
 
 	// 2. Approve as Lease requesting 1h TTL -> must be capped to 10m by capped-stripe rule,
 	//    and default command scope bound to cmd:psql!
@@ -149,6 +160,9 @@ policy:
 		t.Fatalf("expected default command scope cmd:psql, got %v", approved1.Grant.ScopeCommandPattern)
 	}
 	leaseID := approved1.Grant.ID
+	if approved1.ApprovalSource != "human" || approved1.Grant.Mode != "lease" {
+		t.Fatalf("expected human-issued lease: %+v", approved1)
+	}
 
 	// 3. Redeem 1st request -> remaining_uses drops 3 -> 2.
 	resp, body = h.doJSON(http.MethodPost, "/v1/requests/"+req1.ID+"/redeem", agentKey, nil)
@@ -169,6 +183,9 @@ policy:
 	_ = json.Unmarshal(body, &req2)
 	if req2.Status != "approved" || req2.ApproverID == nil || *req2.ApproverID != "lease:"+leaseID {
 		t.Fatalf("expected req2 auto-approved by lease %s, got %+v", leaseID, req2)
+	}
+	if req2.ApprovalSource != "lease_reuse" || req2.Grant == nil || req2.Grant.Mode != "lease" {
+		t.Fatalf("expected reuse of the same lease: %+v", req2)
 	}
 
 	// Redeem req2 -> receives ONLY prod/DB_PASS (least privilege, not STRIPE_API_KEY!).

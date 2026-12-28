@@ -368,7 +368,7 @@ policy:
 
 	_, apiKey := h.createAgent("multi-agent")
 
-	// 1. auto_approve + deny -> entire request rejected with 403 and logged as request.denied, zero AccessRequests created.
+	// 1. A denied reference denies the entire request, including its audit record.
 	resp, body := h.doJSON(http.MethodPost, "/v1/requests", apiKey, map[string]any{
 		"secret_refs": []string{"dev/REDIS_URL", "prod/ROOT_KEY"},
 		"mode":        "cli",
@@ -389,12 +389,29 @@ policy:
 	}
 
 	arCount := h.countRows("access_requests")
-	if arCount != 0 {
-		t.Fatalf("expected 0 persisted AccessRequests after denied requests, got %d", arCount)
+	if arCount != 2 {
+		t.Fatalf("expected 2 persisted denied AccessRequests, got %d", arCount)
 	}
-	deniedCount := len(h.auditEventsAsc("request.denied"))
-	if deniedCount != 2 {
-		t.Fatalf("expected 2 request.denied audit events, got %d", deniedCount)
+	var rejection struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(body, &rejection); err != nil || rejection.RequestID == "" {
+		t.Fatalf("denial must return its request ID: %s", body)
+	}
+	denials := h.auditEventsAsc("request.denied")
+	hasAudit := false
+	for _, event := range denials {
+		if event.RequestID != nil && *event.RequestID == rejection.RequestID {
+			hasAudit = true
+		}
+	}
+	if len(denials) != 2 || !hasAudit {
+		t.Fatalf("denial missing matching audit event: %+v", denials)
+	}
+	resp, body = h.doJSON(http.MethodGet, "/v1/requests/"+rejection.RequestID, apiKey, nil)
+	var denied broker.AccessRequestView
+	if err := json.Unmarshal(body, &denied); err != nil || resp.StatusCode != http.StatusOK || denied.Status != "denied" || denied.Grant != nil {
+		t.Fatalf("could not retrieve denied request: HTTP %d %s", resp.StatusCode, body)
 	}
 
 	// 3. auto_approve + require_approval -> entire request enters pending with no Grant (redeem rejected with 409).

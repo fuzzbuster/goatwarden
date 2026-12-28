@@ -36,8 +36,9 @@ type Server struct {
 }
 
 type apiError struct {
-	Error   string `json:"error"`
-	Message string `json:"message"`
+	Error     string `json:"error"`
+	Message   string `json:"message"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
 // New constructs a new REST API Server backed by the provided Broker Service.

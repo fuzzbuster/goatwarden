@@ -83,7 +83,7 @@ func (s *Server) handleCreateRequest(c echo.Context) error {
 		case errors.Is(err, broker.ErrInvalidInput):
 			return writeError(c, http.StatusBadRequest, "invalid_request", err.Error())
 		case errors.Is(err, broker.ErrPolicyDenied):
-			return writeError(c, http.StatusForbidden, "policy_denied", "access request denied by policy")
+			return c.JSON(http.StatusForbidden, apiError{Error: "policy_denied", Message: "access request denied by policy", RequestID: view.ID})
 		default:
 			s.logger.Error("create access request failed", "agent_id", ag.ID, "error", err)
 			return writeError(c, http.StatusInternalServerError, "internal_error", "failed to create access request")
