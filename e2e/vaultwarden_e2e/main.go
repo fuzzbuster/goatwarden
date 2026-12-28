@@ -850,8 +850,17 @@ sys.stderr.write("LEAK_STDERR:" + os.environ["REDIS_URL"] + "\n")
 		"JWT_SECRET":  sha256Hex(secretJWTSecret),
 		"SENTRY_DSN":  sha256Hex(secretSentryDSN),
 	}
-	stdoutStr := stdoutBuf.String()
-	stderrStr := stderrBuf.String()
+	var receipt struct {
+		ApprovalSource string `json:"approval_source"`
+		GrantMode      string `json:"grant_mode"`
+		Stdout         string `json:"stdout"`
+		Stderr         string `json:"stderr"`
+	}
+	if err := json.Unmarshal(stdoutBuf.Bytes(), &receipt); err != nil || receipt.ApprovalSource != "policy" || receipt.GrantMode != "one_shot" {
+		return fmt.Errorf("invalid default command receipt: %v", err)
+	}
+	stdoutStr := receipt.Stdout
+	stderrStr := receipt.Stderr
 	for k, h := range wantHashes {
 		if !strings.Contains(stdoutStr, "HASH:"+k+"="+h) {
 			return fmt.Errorf("missing expected SHA-256 hash for %s in stdout:\n%s", k, stdoutStr)
@@ -882,7 +891,7 @@ v = os.environ["STRIPE_API_KEY"]
 print("ORG_HASH=" + hashlib.sha256(v.encode()).hexdigest())
 print("ORG_LEAK=" + v)
 `
-	prodCmd := exec.Command(gwBin, "run",
+	prodCmd := exec.Command(gwBin, "run", "--stream",
 		"-s", "prod/billing/STRIPE_API_KEY",
 		"-r", "Vaultwarden E2E org collection billing check",
 		"--timeout", "30s",

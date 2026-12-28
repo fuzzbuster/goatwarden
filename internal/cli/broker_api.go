@@ -64,8 +64,9 @@ func (c *agentConnFlags) resolve() (brokerURL string, agentKey string, err error
 }
 
 type brokerAPIError struct {
-	Error   string `json:"error"`
-	Message string `json:"message"`
+	Error     string `json:"error"`
+	Message   string `json:"message"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
 func (e *brokerAPIError) format(statusCode int) string {
@@ -116,6 +117,7 @@ type accessRequestResponse struct {
 	AgentName          string                `json:"agent_name,omitempty"`
 	AgentTags          []string              `json:"agent_tags,omitempty"`
 	Status             string                `json:"status"`
+	ApprovalSource     string                `json:"approval_source,omitempty"`
 	SecretRefs         []string              `json:"secret_refs"`
 	Mode               string                `json:"mode"`
 	Command            []string              `json:"command,omitempty"`
@@ -251,12 +253,13 @@ func (a *brokerAPI) CreateAccessRequest(ctx context.Context, payload createAcces
 	if err != nil {
 		return nil, fmt.Errorf("submit access request to broker: %w", err)
 	}
-	if resp.StatusCode() == http.StatusForbidden {
+	if resp.StatusCode() == http.StatusForbidden && errResp.Error == "policy_denied" {
+		denied := &accessRequestResponse{ID: errResp.RequestID, Status: "denied"}
 		msg := strings.TrimSpace(errResp.Message)
 		if msg != "" && !strings.EqualFold(msg, errPolicyDenied.Error()) {
-			return nil, fmt.Errorf("%w: %s", errPolicyDenied, msg)
+			return denied, fmt.Errorf("%w: %s", errPolicyDenied, msg)
 		}
-		return nil, errPolicyDenied
+		return denied, errPolicyDenied
 	}
 	if resp.StatusCode() == http.StatusTooManyRequests {
 		base := errRateLimited

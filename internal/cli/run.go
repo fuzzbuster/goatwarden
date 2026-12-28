@@ -2,10 +2,10 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -24,6 +24,7 @@ type runOptions struct {
 	envFiles []string
 	reason   string
 	timeout  time.Duration
+	stream   bool
 }
 
 func newRunCmd() *cobra.Command {
@@ -44,6 +45,7 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&opts.reason, "reason", "r", "", "Optional human-readable reason for the Access Request")
 	cmd.Flags().DurationVar(&opts.timeout, "timeout", 0, "Maximum time to wait for approval (e.g., 5m, 30s)")
 
+	cmd.Flags().BoolVar(&opts.stream, "stream", false, "Stream scrubbed child output directly instead of a JSON receipt")
 	return cmd
 }
 
@@ -73,81 +75,23 @@ func executeRun(cmd *cobra.Command, args []string, opts *runOptions) error {
 		return err
 	}
 
-	ctx := cmd.Context()
-	stderr := cmd.ErrOrStderr()
-	stdout := cmd.OutOrStdout()
-	stdin := cmd.InOrStdin()
-
 	api := newBrokerAPI(brokerURL, agentKey)
-
-	ttlSeconds := 0
-	if opts.timeout > 0 {
-		ttlSeconds = int(math.Ceil(opts.timeout.Seconds()))
-		if ttlSeconds < 1 {
-			ttlSeconds = 1
-		}
+	run := commandRun{
+		plan: plan, reason: opts.reason, timeout: opts.timeout, progress: cmd.ErrOrStderr(),
+		child: childCommand{argv: commandArgv, stdin: cmd.InOrStdin(), stdout: cmd.OutOrStdout(), stderr: cmd.ErrOrStderr()},
 	}
-
-	ar, err := api.CreateAccessRequest(ctx, createAccessRequestPayload{
-		SecretRefs: plan.secretRefs,
-		Mode:       "cli",
-		Command:    commandArgv,
-		Reason:     strings.TrimSpace(opts.reason),
-		TTLSeconds: ttlSeconds,
-	})
-	if err != nil {
-		if errors.Is(err, errPolicyDenied) {
-			_, _ = fmt.Fprintf(stderr, "goatwarden: %s\n", err.Error())
-			return &ExitError{Code: ExitCodeDenied, Msg: err.Error(), Err: err, Silent: true}
-		}
-		if errors.Is(err, errRateLimited) || errors.Is(err, errTooManyPending) {
-			_, _ = fmt.Fprintf(stderr, "goatwarden: %s\n", err.Error())
-			return &ExitError{Code: 1, Msg: err.Error(), Err: err, Silent: true}
-		}
-		return err
+	if !opts.stream {
+		run.captureLimit = defaultReceiptOutputBytes
 	}
-
-	if ar.Status == "pending" {
-		ar, err = waitForApproval(ctx, api, ar, opts.timeout, stderr)
-		if err != nil {
-			return err
-		}
-	} else if ar.Status == "approved" && ar.Grant != nil && ar.Grant.Mode == "lease" && ar.ApproverID != nil && strings.HasPrefix(*ar.ApproverID, "lease:") {
-		_, _ = fmt.Fprintf(
-			stderr,
-			"goatwarden: access request %s approved via active lease %s (remaining before redeem: %d/%d, expires %s)\n",
-			ar.ID,
-			ar.Grant.ID,
-			ar.Grant.RemainingUses,
-			ar.Grant.MaxUses,
-			ar.Grant.ExpiresAt.UTC().Format(time.RFC3339),
-		)
+	receipt, runErr := api.runCommand(cmd.Context(), run)
+	if opts.stream {
+		return runErr
 	}
-
-	if ar.Status != "approved" {
-		return handleTerminalDecision(ar, stderr)
+	if err := json.NewEncoder(cmd.OutOrStdout()).Encode(receipt); err != nil {
+		return fmt.Errorf("write execution receipt: %w", err)
 	}
-
-	redeemed, err := api.RedeemAccessRequest(ctx, ar.ID)
-	if err != nil {
-		return err
-	}
-
-	result, err := runRedeemedCommand(ctx, api, ar.ID, plan, redeemed, childCommand{
-		argv: commandArgv, stdin: stdin, stdout: stdout, stderr: stderr,
-	})
-	if err != nil {
-		return err
-	}
-	if result.startErr != nil {
-		return result.startErr
-	}
-	if result.exitCode != 0 {
-		return &ExitError{
-			Code:   result.exitCode,
-			Msg:    fmt.Sprintf("command exited with status %d", result.exitCode),
-			Silent: true,
-		}
+	if runErr != nil {
+		return &ExitError{Code: ExitCode(runErr), Err: runErr, Silent: true}
 	}
 	return nil
 }
@@ -369,8 +313,8 @@ func runChildProcessWithDir(
 	flushErr := errors.Join(out.Close(), errOut.Close())
 	durationMS = time.Since(startTime).Milliseconds()
 
-	if _, signaled := context.Cause(ctx).(childSignal); signaled && errors.Is(waitErr, context.Canceled) {
-		// A child that handles the forwarded signal and exits successfully stays successful.
+	if child.ProcessState != nil && child.ProcessState.Success() && errors.Is(waitErr, context.Canceled) {
+		// A child may handle the stop request and exit cleanly.
 		waitErr = nil
 	}
 	if waitErr == nil {
@@ -388,4 +332,12 @@ func runChildProcessWithDir(
 		return execExitErr.ExitCode(), durationMS, nil
 	}
 	return 1, durationMS, waitErr
+}
+
+func scrubInlineSecrets(message string, secrets []string) string {
+	var out strings.Builder
+	w := scrub.NewWriter(&out, secrets)
+	_, _ = io.WriteString(w, message)
+	_ = w.Close()
+	return out.String()
 }

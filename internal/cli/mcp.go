@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,7 +24,6 @@ const (
 
 	mcpDefaultTimeoutSeconds = 120
 	mcpMaxTimeoutSeconds     = 1800
-	mcpDefaultMaxOutputBytes = 64 * 1024
 	mcpMaxOutputBytes        = 512 * 1024
 )
 
@@ -42,10 +40,9 @@ func newMCPCmd() *cobra.Command {
 				return err
 			}
 			srv := &mcpServer{
-				api:    newBrokerAPI(brokerURL, agentKey),
-				in:     cmd.InOrStdin(),
-				out:    cmd.OutOrStdout(),
-				errOut: cmd.ErrOrStderr(),
+				api: newBrokerAPI(brokerURL, agentKey),
+				in:  cmd.InOrStdin(),
+				out: cmd.OutOrStdout(),
 			}
 			return srv.Serve(cmd.Context())
 		},
@@ -93,20 +90,34 @@ type mcpCallToolResult struct {
 }
 
 type mcpServer struct {
-	api    *brokerAPI
-	in     io.Reader
-	out    io.Writer
-	errOut io.Writer
-	outMu  sync.Mutex
+	api     *brokerAPI
+	in      io.Reader
+	out     io.Writer
+	outMu   sync.Mutex
+	callsMu sync.Mutex
+	calls   map[string]context.CancelFunc
+	workers sync.WaitGroup
 }
 
-func (s *mcpServer) Serve(ctx context.Context) error {
+func (s *mcpServer) Serve(parent context.Context) error {
+	ctx, stop := context.WithCancelCause(parent)
+	s.calls = make(map[string]context.CancelFunc)
+	stopRead := context.AfterFunc(ctx, func() {
+		if input, ok := s.in.(io.Closer); ok {
+			_ = input.Close()
+		}
+	})
+	defer func() {
+		stopRead()
+		stop(context.Canceled)
+		s.workers.Wait()
+	}()
 	scanner := bufio.NewScanner(s.in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	for scanner.Scan() {
 		if ctx.Err() != nil {
-			return nil
+			break
 		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -115,7 +126,7 @@ func (s *mcpServer) Serve(ctx context.Context) error {
 
 		var req jsonRPCRequest
 		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			if writeErr := s.writeResponse(jsonRPCResponse{
+			if writeErr := s.writeMessage(jsonRPCResponse{
 				JSONRPC: "2.0",
 				Error:   &jsonRPCError{Code: -32700, Message: fmt.Sprintf("parse error: %v", err)},
 			}); writeErr != nil {
@@ -128,7 +139,7 @@ func (s *mcpServer) Serve(ctx context.Context) error {
 		isNotification := len(req.ID) == 0 || string(bytes.TrimSpace(req.ID)) == "null"
 		if req.JSONRPC != "" && req.JSONRPC != "2.0" {
 			if !isNotification {
-				if writeErr := s.writeResponse(jsonRPCResponse{
+				if writeErr := s.writeMessage(jsonRPCResponse{
 					JSONRPC: "2.0",
 					ID:      req.ID,
 					Error:   &jsonRPCError{Code: -32600, Message: "invalid jsonrpc version"},
@@ -139,31 +150,96 @@ func (s *mcpServer) Serve(ctx context.Context) error {
 			continue
 		}
 
-		result, rpcErr := s.dispatch(ctx, req)
 		if isNotification {
+			if req.Method == "notifications/cancelled" {
+				var p struct {
+					RequestID json.RawMessage `json:"requestId"`
+				}
+				if json.Unmarshal(req.Params, &p) == nil {
+					s.callsMu.Lock()
+					cancel := s.calls[rpcCallKey(p.RequestID)]
+					s.callsMu.Unlock()
+					if cancel != nil {
+						cancel()
+					}
+				}
+			}
 			continue
 		}
+		if req.Method == "tools/call" {
+			if err := s.startTool(ctx, req, stop); err != nil {
+				return err
+			}
+			continue
+		}
+		result, rpcErr := s.dispatch(req)
 		resp := jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result:  result,
 			Error:   rpcErr,
 		}
-		if writeErr := s.writeResponse(resp); writeErr != nil {
+		if writeErr := s.writeMessage(resp); writeErr != nil {
 			return writeErr
 		}
 	}
 
+	if parent.Err() != nil {
+		return nil
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
 		return fmt.Errorf("read mcp stdio input: %w", err)
 	}
 	return nil
 }
 
-func (s *mcpServer) writeResponse(resp jsonRPCResponse) error {
+// Numeric and string IDs are distinct. Decode strings so equivalent JSON
+// escapes in a cancellation notification address the same call.
+func rpcCallKey(id json.RawMessage) string {
+	id = bytes.TrimSpace(id)
+	if len(id) == 0 {
+		return ""
+	}
+	if id[0] == '"' {
+		var value string
+		if json.Unmarshal(id, &value) != nil {
+			return ""
+		}
+		return "s:" + value
+	}
+	if id[0] == '-' || id[0] >= '0' && id[0] <= '9' {
+		return "n:" + string(id)
+	}
+	return ""
+}
+
+func (s *mcpServer) startTool(ctx context.Context, req jsonRPCRequest, fail context.CancelCauseFunc) error {
+	key := rpcCallKey(req.ID)
+	s.callsMu.Lock()
+	if _, exists := s.calls[key]; exists || key == "" {
+		s.callsMu.Unlock()
+		return s.writeMessage(jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &jsonRPCError{Code: -32600, Message: "invalid or duplicate active request ID"}})
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	s.calls[key] = cancel
+	s.callsMu.Unlock()
+	s.workers.Go(func() {
+		defer cancel()
+		result, rpcErr := s.handleToolsCall(callCtx, req.Params)
+		s.callsMu.Lock()
+		delete(s.calls, key)
+		s.callsMu.Unlock()
+		if err := s.writeMessage(jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rpcErr}); err != nil {
+			fail(err)
+		}
+	})
+	return nil
+}
+
+func (s *mcpServer) writeMessage(resp any) error {
 	raw, err := json.Marshal(resp)
 	if err != nil {
 		return fmt.Errorf("marshal mcp response: %w", err)
@@ -176,18 +252,14 @@ func (s *mcpServer) writeResponse(resp jsonRPCResponse) error {
 	return nil
 }
 
-func (s *mcpServer) dispatch(ctx context.Context, req jsonRPCRequest) (any, *jsonRPCError) {
+func (s *mcpServer) dispatch(req jsonRPCRequest) (any, *jsonRPCError) {
 	switch req.Method {
 	case "initialize":
 		return s.handleInitialize(req.Params), nil
-	case "notifications/initialized", "notifications/cancelled":
-		return nil, nil
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
 		return map[string]any{"tools": mcpToolDefinitions()}, nil
-	case "tools/call":
-		return s.handleToolsCall(ctx, req.Params)
 	default:
 		return nil, &jsonRPCError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)}
 	}
@@ -333,6 +405,9 @@ func (s *mcpServer) handleToolsCall(ctx context.Context, rawParams json.RawMessa
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
+		Meta      struct {
+			ProgressToken json.RawMessage `json:"progressToken"`
+		} `json:"_meta"`
 	}
 	if err := json.Unmarshal(rawParams, &params); err != nil {
 		return nil, &jsonRPCError{Code: -32602, Message: fmt.Sprintf("invalid tools/call params: %v", err)}
@@ -349,7 +424,7 @@ func (s *mcpServer) handleToolsCall(ctx context.Context, rawParams json.RawMessa
 	case "goatwarden_check_request":
 		return s.callCheckRequest(ctx, params.Arguments), nil
 	case "goatwarden_run_command":
-		return s.callRunCommand(ctx, params.Arguments), nil
+		return s.callRunCommand(ctx, params.Arguments, params.Meta.ProgressToken), nil
 	default:
 		return nil, &jsonRPCError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", params.Name)}
 	}
@@ -448,7 +523,7 @@ func (s *mcpServer) callCheckRequest(ctx context.Context, rawArgs json.RawMessag
 	return newMCPToolResult(ar, false)
 }
 
-func (s *mcpServer) callRunCommand(ctx context.Context, rawArgs json.RawMessage) mcpCallToolResult {
+func (s *mcpServer) callRunCommand(ctx context.Context, rawArgs, progressToken json.RawMessage) mcpCallToolResult {
 	var args struct {
 		Secrets        []string `json:"secrets"`
 		EnvFiles       []string `json:"env_files"`
@@ -517,221 +592,27 @@ func (s *mcpServer) callRunCommand(ctx context.Context, rawArgs json.RawMessage)
 
 	maxOut := args.MaxOutputBytes
 	if maxOut <= 0 {
-		maxOut = mcpDefaultMaxOutputBytes
+		maxOut = defaultReceiptOutputBytes
 	}
 	if maxOut > mcpMaxOutputBytes {
 		maxOut = mcpMaxOutputBytes
 	}
 
-	ttlSeconds := int(math.Ceil(timeout.Seconds()))
-	ar, err := s.api.CreateAccessRequest(ctx, createAccessRequestPayload{
-		SecretRefs: plan.secretRefs,
-		Mode:       "cli",
-		Command:    args.Command,
-		Reason:     strings.TrimSpace(args.Reason),
-		TTLSeconds: ttlSeconds,
-	})
-	if err != nil {
-		switch {
-		case errors.Is(err, errPolicyDenied):
-			return newMCPToolResult(map[string]any{
-				"status":     "denied",
-				"error_code": "policy_denied",
-				"message":    err.Error(),
-				"guidance":   "Call goatwarden_list_secrets to verify permitted Secret References and avoid high-risk shell wrappers (sh -c, env, printenv) that may violate policy max_risk thresholds.",
-			}, true)
-		case errors.Is(err, errRateLimited):
-			return newMCPToolResult(map[string]any{
-				"status":     "rejected",
-				"error_code": "rate_limited",
-				"message":    err.Error(),
-				"guidance":   "Wait briefly before retrying or check goatwarden_list_leases for reusable active Lease Grants.",
-			}, true)
-		case errors.Is(err, errTooManyPending):
-			return newMCPToolResult(map[string]any{
-				"status":     "rejected",
-				"error_code": "too_many_pending",
-				"message":    err.Error(),
-				"guidance":   "Wait for existing pending Access Requests to be decided or expire before submitting more.",
-			}, true)
-		default:
-			return newMCPToolResult(map[string]any{
-				"error_code": "broker_error",
-				"message":    err.Error(),
-			}, true)
+	run := commandRun{
+		plan: plan, reason: args.Reason, timeout: timeout, progress: io.Discard,
+		captureLimit: maxOut,
+		child:        childCommand{argv: args.Command, workingDir: workingDir, stdin: bytes.NewReader(nil)},
+	}
+	if rpcCallKey(progressToken) != "" {
+		run.onPending = func(id string) error {
+			return s.writeMessage(map[string]any{
+				"jsonrpc": "2.0", "method": "notifications/progress",
+				"params": map[string]any{"progressToken": progressToken, "progress": 0,
+					"message": "Waiting for approval of request " + id,
+					"_meta":   map[string]string{"goatwarden/request_id": id}},
+			})
 		}
 	}
-
-	approvalSource := "auto_approve"
-	if ar.Status == "approved" && ar.ApproverID != nil && strings.HasPrefix(*ar.ApproverID, "lease:") {
-		approvalSource = "lease"
-	}
-
-	if ar.Status == "pending" {
-		approvalSource = "approved"
-		waited, waitErr := waitForApproval(ctx, s.api, ar, timeout, io.Discard)
-		if waitErr != nil {
-			var exitErr *ExitError
-			if errors.As(waitErr, &exitErr) && exitErr.Code == ExitCodeTimeout {
-				return newMCPToolResult(map[string]any{
-					"status":       "timeout",
-					"error_code":   "approval_timeout",
-					"request_id":   ar.ID,
-					"risk_level":   ar.RiskLevel,
-					"risk_reasons": ar.RiskReasons,
-					"message":      exitErr.Msg,
-					"guidance":     "No Approver decided within timeout_seconds and the request TTL elapsed. Call goatwarden_check_request to confirm final status, or resubmit with a clearer reason or longer timeout_seconds when an Approver is available.",
-				}, true)
-			}
-			return newMCPToolResult(map[string]any{
-				"error_code": "wait_failed",
-				"request_id": ar.ID,
-				"message":    waitErr.Error(),
-			}, true)
-		}
-		ar = waited
-		if ar.Grant != nil && ar.Grant.Mode == "lease" {
-			approvalSource = "lease"
-		}
-	}
-
-	if ar.Status != "approved" {
-		return mcpTerminalDecisionResult(ar)
-	}
-
-	redeemed, err := s.api.RedeemAccessRequest(ctx, ar.ID)
-	if err != nil {
-		return newMCPToolResult(map[string]any{
-			"error_code": "redeem_failed",
-			"request_id": ar.ID,
-			"message":    err.Error(),
-		}, true)
-	}
-
-	stdoutBuf := &cappedBuffer{limit: maxOut}
-	stderrBuf := &cappedBuffer{limit: maxOut}
-	result, err := runRedeemedCommand(ctx, s.api, ar.ID, plan, redeemed, childCommand{
-		argv: args.Command, workingDir: workingDir, stdin: bytes.NewReader(nil), stdout: stdoutBuf, stderr: stderrBuf,
-	})
-	if err != nil {
-		return newMCPToolResult(map[string]any{
-			"error_code": "env_build_failed",
-			"request_id": ar.ID,
-			"message":    result.errorText,
-		}, true)
-	}
-
-	payload := map[string]any{
-		"status":           "completed",
-		"request_id":       ar.ID,
-		"approval_source":  approvalSource,
-		"risk_level":       ar.RiskLevel,
-		"risk_reasons":     ar.RiskReasons,
-		"exit_code":        result.exitCode,
-		"duration_ms":      result.durationMS,
-		"stdout":           stdoutBuf.String(),
-		"stderr":           stderrBuf.String(),
-		"stdout_truncated": stdoutBuf.truncated,
-		"stderr_truncated": stderrBuf.truncated,
-	}
-	if ar.Grant != nil && ar.Grant.Mode == "lease" {
-		payload["lease_id"] = ar.Grant.ID
-		payload["lease_expires_at"] = ar.Grant.ExpiresAt.UTC().Format(time.RFC3339)
-	}
-
-	if result.startErr != nil {
-		payload["status"] = "failed"
-		payload["error_code"] = "exec_failed"
-		payload["message"] = result.errorText
-		return newMCPToolResult(payload, true)
-	}
-	if result.exitCode != 0 {
-		payload["error_code"] = "command_failed"
-		payload["message"] = fmt.Sprintf("command exited with status %d", result.exitCode)
-		return newMCPToolResult(payload, true)
-	}
-	return newMCPToolResult(payload, false)
-}
-
-func mcpTerminalDecisionResult(ar *accessRequestResponse) mcpCallToolResult {
-	payload := map[string]any{
-		"status":       ar.Status,
-		"request_id":   ar.ID,
-		"risk_level":   ar.RiskLevel,
-		"risk_reasons": ar.RiskReasons,
-	}
-	if ar.ApproverID != nil && strings.TrimSpace(*ar.ApproverID) != "" {
-		payload["approver_id"] = strings.TrimSpace(*ar.ApproverID)
-	}
-	if ar.DecisionNote != nil && strings.TrimSpace(*ar.DecisionNote) != "" {
-		payload["decision_note"] = strings.TrimSpace(*ar.DecisionNote)
-	}
-
-	switch ar.Status {
-	case "denied":
-		payload["error_code"] = "approver_denied"
-		msg := fmt.Sprintf("access request %s denied", ar.ID)
-		if note, ok := payload["decision_note"].(string); ok {
-			msg = fmt.Sprintf("%s: %s", msg, note)
-		}
-		payload["message"] = msg
-		guidance := "Review decision_note and risk_reasons before adjusting your command or asking the operator."
-		if strings.EqualFold(ar.RiskLevel, "high") {
-			guidance = "Command was flagged HIGH risk. Replace shell wrappers or env dumpers with a direct narrow executable command and resubmit."
-		}
-		payload["guidance"] = guidance
-	case "expired":
-		payload["error_code"] = "request_expired"
-		payload["message"] = fmt.Sprintf("access request %s expired before approval", ar.ID)
-		payload["guidance"] = "Resubmit the command when an Approver is available."
-	default:
-		payload["error_code"] = "unexpected_status"
-		payload["message"] = fmt.Sprintf("access request %s entered unexpected status %q", ar.ID, ar.Status)
-	}
-	return newMCPToolResult(payload, true)
-}
-
-type cappedBuffer struct {
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (c *cappedBuffer) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.limit <= 0 {
-		return len(p), nil
-	}
-	remaining := c.limit - c.buf.Len()
-	if remaining <= 0 {
-		if len(p) > 0 {
-			c.truncated = true
-		}
-		return len(p), nil
-	}
-	if len(p) > remaining {
-		_, _ = c.buf.Write(p[:remaining])
-		c.truncated = true
-		return len(p), nil
-	}
-	_, _ = c.buf.Write(p)
-	return len(p), nil
-}
-
-func (c *cappedBuffer) String() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.buf.String()
-}
-
-func scrubInlineSecrets(s string, secrets []string) string {
-	out := s
-	for _, secret := range secrets {
-		if len(secret) >= 6 {
-			out = strings.ReplaceAll(out, secret, "[REDACTED]")
-		}
-	}
-	return out
+	receipt, runErr := s.api.runCommand(ctx, run)
+	return newMCPToolResult(receipt, runErr != nil)
 }

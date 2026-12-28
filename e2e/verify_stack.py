@@ -395,9 +395,12 @@ def main():
         {"GOATWARDEN_TOKEN": agent_key},
     )
     check(res.returncode == 0, f"Auto-approved dev run exit=0 (stderr={res.stderr.strip()})")
-    check(f"HASH_DEV={sha256_hex(SECRETS['DEV_API_KEY'])}" in res.stdout, "Child received exact real DEV_API_KEY from Infisical")
-    check(f"HASH_REDIS={sha256_hex(SECRETS['REDIS_URL'])}" in res.stdout, "Child received exact renamed CUSTOM_REDIS from Infisical")
-    check("[REDACTED]" in res.stdout and "[REDACTED]" in res.stderr, "Scrubber replaced leaked secrets with [REDACTED] in stdout & stderr")
+    receipt = json.loads(res.stdout)
+    check(receipt["approval_source"] == "policy" and receipt["grant_mode"] == "one_shot", "Receipt distinguishes policy approval and one-shot grant")
+    check(f"HASH_DEV={sha256_hex(SECRETS['DEV_API_KEY'])}" in receipt["stdout"], "Child received exact real DEV_API_KEY from Infisical")
+    check(f"HASH_REDIS={sha256_hex(SECRETS['REDIS_URL'])}" in receipt["stdout"], "Child received exact renamed CUSTOM_REDIS from Infisical")
+    check("[REDACTED]" in receipt["stdout"] and "[REDACTED]" in receipt["stderr"], "Scrubber replaced leaked secrets with [REDACTED] in stdout & stderr")
+    assert_no_secret_leak(receipt["stdout"] + receipt["stderr"])
     assert_no_secret_leak(res.stdout + "\n" + res.stderr)
     check(True, "Zero raw/URL/Base64 secret leakage in dev stdout & stderr")
 
@@ -427,6 +430,8 @@ def main():
         {"GOATWARDEN_TOKEN": agent_key},
     )
     check(res.returncode == 77, f"Policy-denied command exited with 77 (got {res.returncode})")
+    refusal = json.loads(res.stdout)
+    check(refusal["request_id"] and refusal["status"] == "denied" and "exit_code" not in refusal, "Policy denial has a traceable ID and no child exit code")
     check(res.stderr.strip() == "goatwarden: access request denied by policy", f"Clean non-duplicated policy-deny stderr: {res.stderr.strip()!r}")
     assert_no_secret_leak(res.stdout + res.stderr)
     check(True, "Policy-denied command never leaked secrets")
@@ -453,7 +458,7 @@ def main():
     env["GOATWARDEN_TOKEN"] = agent_key
     proc = subprocess.Popen(
         [
-            BIN, "run",
+            BIN, "run", "--stream",
             "-s", "prod/STRIPE_API_KEY",
             "-s", "prod/billing/BILLING_SIGNING_KEY",
             "-r", "E2E real billing verification",
@@ -649,6 +654,8 @@ def main():
         {"GOATWARDEN_TOKEN": agent_key},
     )
     check(r_reuse.returncode == 0 and "approved via active lease" in r_reuse.stderr, "Second identical run auto-reused active Lease via CLI")
+    reuse_receipt = json.loads(r_reuse.stdout)
+    check(reuse_receipt["approval_source"] == "lease_reuse" and reuse_receipt["grant_mode"] == "lease", "Receipt identifies reuse independently of grant mode")
     assert_no_secret_leak(r_reuse.stdout + "\n" + r_reuse.stderr)
 
     # Third run exceeds max_uses=2 -> falls back to pending approval

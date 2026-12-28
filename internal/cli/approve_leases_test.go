@@ -102,6 +102,10 @@ func TestCLIApproveAndAdminLeasesLifecycle(t *testing.T) {
 	if !strings.Contains(firstRun.stdout, sha256Hex("sk_live_super_secret_stripe_key")) {
 		t.Fatalf("first run missing injected secret hash: %q", firstRun.stdout)
 	}
+	firstReceipt := decodeRunReceipt(t, firstRun.stdout)
+	if firstReceipt.RequestID != pending.ID || firstReceipt.ApprovalSource != "human" || firstReceipt.GrantMode != "lease" {
+		t.Fatalf("wrong source for first lease use: %+v", firstReceipt)
+	}
 	if !strings.Contains(firstRun.stderr, "approved with lease") || !strings.Contains(firstRun.stderr, "remaining before redeem: 3/3") {
 		t.Fatalf("first run stderr missing lease approval summary: %q", firstRun.stderr)
 	}
@@ -113,6 +117,10 @@ func TestCLIApproveAndAdminLeasesLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(secondOut, sha256Hex("sk_live_super_secret_stripe_key")) {
 		t.Fatalf("second run missing injected secret hash: %q", secondOut)
+	}
+	reused := decodeRunReceipt(t, secondOut)
+	if reused.RequestID == firstReceipt.RequestID || reused.ApprovalSource != "lease_reuse" || reused.GrantMode != "lease" {
+		t.Fatalf("wrong source for lease reuse: %+v", reused)
 	}
 	if !strings.Contains(secondErrOut, "approved via active lease") || !strings.Contains(secondErrOut, "remaining before redeem: 2/3") {
 		t.Fatalf("second run stderr missing active lease summary: %q", secondErrOut)

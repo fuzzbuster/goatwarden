@@ -436,9 +436,26 @@ func TestHelperProcess(t *testing.T) {
 			_, _ = fmt.Fprintln(os.Stderr, args[4])
 		}
 		os.Exit(code)
+	case "wait-for-release":
+		if len(args) != 4 || os.WriteFile(args[2], nil, 0600) != nil {
+			os.Exit(2)
+		}
+		deadline := time.Now().Add(12 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(args[3]); err == nil {
+				os.Exit(0)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		os.Exit(3)
 	case "trap-signal":
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+		if len(args) > 2 {
+			if err := os.WriteFile(args[2], nil, 0600); err != nil {
+				os.Exit(2)
+			}
+		}
 		_, _ = fmt.Fprintln(os.Stdout, "READY")
 		sig := <-sigCh
 		_, _ = fmt.Fprintf(os.Stdout, "CAUGHT:%s\n", sig.String())
@@ -452,6 +469,27 @@ func TestHelperProcess(t *testing.T) {
 func helperCommand(subargs ...string) []string {
 	cmd := []string{os.Args[0], "-test.run=^TestHelperProcess$", "gw-helper"}
 	return append(cmd, subargs...)
+}
+
+type testRunReceipt struct {
+	RequestID      string `json:"request_id"`
+	ApprovalStatus string `json:"approval_status"`
+	ApprovalSource string `json:"approval_source"`
+	GrantMode      string `json:"grant_mode"`
+	Status         string `json:"status"`
+	ExitCode       *int   `json:"exit_code"`
+	Stdout         string `json:"stdout"`
+	Stderr         string `json:"stderr"`
+	ErrorCode      string `json:"error_code"`
+}
+
+func decodeRunReceipt(t *testing.T, output string) testRunReceipt {
+	t.Helper()
+	var receipt testRunReceipt
+	if err := json.Unmarshal([]byte(output), &receipt); err != nil || receipt.RequestID == "" {
+		t.Fatalf("expected a single execution receipt with a request ID: %v, %q", err, output)
+	}
+	return receipt
 }
 
 func TestCLIRunAutoApproveThreeLayerMappingAndCompletionAudit(t *testing.T) {
@@ -508,7 +546,11 @@ func TestCLIRunAutoApproveThreeLayerMappingAndCompletionAudit(t *testing.T) {
 	}
 
 	var gotEnvHashes map[string]string
-	if err := json.Unmarshal([]byte(stdout), &gotEnvHashes); err != nil {
+	receipt := decodeRunReceipt(t, stdout)
+	if receipt.ApprovalStatus != "approved" || receipt.ApprovalSource != "policy" || receipt.GrantMode != "one_shot" || receipt.ExitCode == nil || *receipt.ExitCode != 0 {
+		t.Fatalf("unexpected auto approval receipt: %+v", receipt)
+	}
+	if err := json.Unmarshal([]byte(receipt.Stdout), &gotEnvHashes); err != nil {
 		t.Fatalf("parse child dump-env-sha256 stdout: %v\nraw=%q", err, stdout)
 	}
 
@@ -764,7 +806,11 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		}
 
 		var gotEnvHashes map[string]string
-		if err := json.Unmarshal([]byte(res.stdout), &gotEnvHashes); err != nil {
+		receipt := decodeRunReceipt(t, res.stdout)
+		if receipt.RequestID != pending.ID || receipt.ApprovalSource != "human" || receipt.GrantMode != "one_shot" {
+			t.Fatalf("unexpected manual approval receipt: %+v", receipt)
+		}
+		if err := json.Unmarshal([]byte(receipt.Stdout), &gotEnvHashes); err != nil {
 			t.Fatalf("parse child stdout: %v (raw=%q)", err, res.stdout)
 		}
 		if gotEnvHashes["STRIPE_API_KEY"] != sha256Hex("sk_live_super_secret_stripe_key") {
@@ -888,6 +934,10 @@ func TestCLIRunLongPollApprovalDenialAndTimeout(t *testing.T) {
 		if strings.Contains(res.stdout, "SHOULD_NOT_RUN") {
 			t.Fatalf("child command executed despite denial")
 		}
+		denial := decodeRunReceipt(t, res.stdout)
+		if denial.RequestID != pending.ID || denial.Status != "denied" || denial.ErrorCode != "approver_denied" || denial.ExitCode != nil {
+			t.Fatalf("unexpected denied receipt: %+v", denial)
+		}
 		if !strings.Contains(res.stderr, "denied") || !strings.Contains(res.stderr, "suspicious command") {
 			t.Errorf("stderr = %q, want denial reason", res.stderr)
 		}
@@ -965,11 +1015,10 @@ func TestCLIRunChildExitCodeSignalForwardingAndBestEffortComplete(t *testing.T) 
 		if cli.ExitCode(err) != 42 {
 			t.Fatalf("ExitCode = %d, want 42 (err=%v)", cli.ExitCode(err), err)
 		}
-		if !strings.Contains(stdout, "hello-stdout") {
-			t.Errorf("stdout = %q, want hello-stdout", stdout)
-		}
-		if !strings.Contains(stderr, "hello-stderr") {
-			t.Errorf("stderr = %q, want hello-stderr", stderr)
+		receipt := decodeRunReceipt(t, stdout)
+		if receipt.ExitCode == nil || *receipt.ExitCode != 42 || !strings.Contains(receipt.Stdout, "hello-stdout") ||
+			!strings.Contains(receipt.Stderr, "hello-stderr") || strings.Contains(stderr, "hello-stderr") {
+			t.Errorf("unexpected nonzero exit receipt or leaked child stderr: %+v, %q", receipt, stderr)
 		}
 
 		events, _ := env.queryAudit("command.completed")
@@ -1016,7 +1065,7 @@ func TestCLIRunChildExitCodeSignalForwardingAndBestEffortComplete(t *testing.T) 
 
 		// 1. Verify real binary forwards SIGTERM to child, preserves child's exit code 99,
 		//    and reports completion to Broker.
-		runArgs := []string{"run", "--url", env.server.URL, "--token", env.agentKey, "-s", "dev/REDIS_URL", "--"}
+		runArgs := []string{"run", "--stream", "--url", env.server.URL, "--token", env.agentKey, "-s", "dev/REDIS_URL", "--"}
 		runArgs = append(runArgs, helperCommand("trap-signal")...)
 		cmd := exec.Command(binPath, runArgs...)
 		var stdoutBuf, stderrBuf bytes.Buffer
@@ -1122,7 +1171,7 @@ func TestCLIRunStreamingOutputScrubbing(t *testing.T) {
 		t.Setenv("GOATWARDEN_TOKEN", env.agentKey)
 
 		args := []string{
-			"run",
+			"run", "--stream",
 			"-s", "dev/COMPLEX_SECRET",
 			"-s", "dev/SHORT_SECRET",
 			"-s", "dev/EXACT_SIX",
@@ -1179,7 +1228,7 @@ func TestCLIRunStreamingOutputScrubbing(t *testing.T) {
 		t.Setenv("GOATWARDEN_URL", env.server.URL)
 		t.Setenv("GOATWARDEN_TOKEN", env.agentKey)
 
-		args := []string{"run", "-s", "dev/STRIPE_API_KEY", "--"}
+		args := []string{"run", "--stream", "-s", "dev/STRIPE_API_KEY", "--"}
 		args = append(args, helperCommand("leak-chunked")...)
 
 		stdout, stderr, err := runCLI(context.Background(), args...)
@@ -1216,7 +1265,7 @@ func TestCLIRunStreamingOutputScrubbing(t *testing.T) {
 			t.Fatalf("write env template: %v", err)
 		}
 
-		args := []string{"run", "-s", "dev/REDIS_URL", "--env-file", envFilePath, "--"}
+		args := []string{"run", "--stream", "-s", "dev/REDIS_URL", "--env-file", envFilePath, "--"}
 		args = append(args, helperCommand("dump-env", "REDIS_URL", "PLAIN_CFG")...)
 
 		stdout, stderr, err := runCLI(context.Background(), args...)

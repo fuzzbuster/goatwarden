@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,8 +23,13 @@ import (
 type mcpRPCResp struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
-	Result  json.RawMessage `json:"result"`
-	Error   *struct {
+	Method  string          `json:"method"`
+	Params  struct {
+		Token string            `json:"progressToken"`
+		Meta  map[string]string `json:"_meta"`
+	} `json:"params"`
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"error"`
@@ -175,7 +181,7 @@ func TestCLIMCPServerStdioProtocolToolsScrubbingAndStructuredErrors(t *testing.T
 	if runAutoRes.IsError {
 		t.Fatalf("auto_approve mcp run failed: %s", rawAuto)
 	}
-	if runAutoRes.StructuredContent["approval_source"] != "auto_approve" || runAutoRes.StructuredContent["exit_code"] != float64(0) {
+	if runAutoRes.StructuredContent["approval_source"] != "policy" || runAutoRes.StructuredContent["grant_mode"] != "one_shot" || runAutoRes.StructuredContent["exit_code"] != float64(0) {
 		t.Fatalf("unexpected auto_approve structured content: %+v", runAutoRes.StructuredContent)
 	}
 	for _, forbidden := range []string{
@@ -214,7 +220,7 @@ func TestCLIMCPServerStdioProtocolToolsScrubbingAndStructuredErrors(t *testing.T
 	}
 
 	approvedTool := <-pendingDone
-	if approvedTool.res.IsError || approvedTool.res.StructuredContent["approval_source"] != "lease" {
+	if approvedTool.res.IsError || approvedTool.res.StructuredContent["approval_source"] != "human" || approvedTool.res.StructuredContent["grant_mode"] != "lease" {
 		t.Fatalf("expected lease-approved MCP run, got: %s", approvedTool.raw)
 	}
 	if !strings.Contains(approvedTool.raw, sha256Hex("sk_live_super_secret_stripe_key")) {
@@ -236,7 +242,7 @@ func TestCLIMCPServerStdioProtocolToolsScrubbingAndStructuredErrors(t *testing.T
 		"command": helperCommand("dump-env-sha256", "STRIPE_API_KEY"),
 		"reason":  "mcp lease reuse",
 	})
-	if reuseRes.IsError || reuseRes.StructuredContent["approval_source"] != "lease" {
+	if reuseRes.IsError || reuseRes.StructuredContent["approval_source"] != "lease_reuse" || reuseRes.StructuredContent["grant_mode"] != "lease" {
 		t.Fatalf("expected instant lease reuse on second MCP run, got: %s", rawReuse)
 	}
 
@@ -372,5 +378,99 @@ func TestCLIMCPServerStdioProtocolToolsScrubbingAndStructuredErrors(t *testing.T
 		if matches != 1 {
 			t.Fatalf("completion count = %d, want 1", matches)
 		}
+	}
+
+	sendRun := func(id any, ref string, argv []string, token string) {
+		params := map[string]any{"name": "goatwarden_run_command", "arguments": map[string]any{
+			"secrets": []string{ref}, "command": argv, "timeout_seconds": 5,
+		}}
+		if token != "" {
+			params["_meta"] = map[string]string{"progressToken": token}
+		}
+		raw, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sendRaw(string(raw))
+	}
+	readTool := func(id string) mcpToolResp {
+		t.Helper()
+		resp := readResp()
+		var result mcpToolResp
+		if string(resp.ID) != id || resp.Error != nil || json.Unmarshal(resp.Result, &result) != nil {
+			t.Fatalf("unexpected response for %s: %+v", id, resp)
+		}
+		return result
+	}
+	// Keep a pending command open while another request runs in the very same session.
+	sendRun("waiting", "prod/MAIN_DB_PASS", helperCommand("exit", "0"), "approval-progress")
+	progress := readResp()
+	pendingID := progress.Params.Meta["goatwarden/request_id"]
+	if progress.Method != "notifications/progress" || progress.Params.Token != "approval-progress" || pendingID == "" {
+		t.Fatalf("missing live request ID: %+v", progress)
+	}
+	status, _ := callTool(31, "goatwarden_check_request", map[string]any{"request_id": pendingID})
+	if status.StructuredContent["status"] != "pending" {
+		t.Fatalf("unexpected pending status: %+v", status)
+	}
+	other, _ := callTool(32, "goatwarden_run_command", map[string]any{"secrets": []string{"dev/REDIS_URL"}, "command": helperCommand("exit", "0")})
+	if other.IsError || other.StructuredContent["exit_code"] != float64(0) {
+		t.Fatalf("independent task did not finish: %+v", other)
+	}
+	sendRaw(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"waiting"}}`)
+	stopped := readTool(`"waiting"`)
+	if !stopped.IsError || stopped.StructuredContent["status"] != "cancelled" || stopped.StructuredContent["request_id"] != pendingID {
+		t.Fatalf("pending cancellation did not address its own request: %+v", stopped)
+	}
+	env.decideApproval(pendingID, "approve", "late approval")
+	status, _ = callTool(33, "goatwarden_check_request", map[string]any{"request_id": pendingID})
+	if status.StructuredContent["status"] != "approved" {
+		t.Fatalf("cancelled waiter consumed its grant: %+v", status)
+	}
+
+	// Explicit cancellation of a running command reports the child's actual exit status.
+	markers := t.TempDir()
+	ready := filepath.Join(markers, "started")
+	otherReady, releaseOther := filepath.Join(markers, "other-started"), filepath.Join(markers, "release-other")
+	sendRun(34, "dev/REDIS_URL", helperCommand("trap-signal", ready), "")
+	sendRun(36, "dev/REDIS_URL", helperCommand("wait-for-release", otherReady, releaseOther), "")
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		_, firstErr := os.Stat(ready)
+		_, otherErr := os.Stat(otherReady)
+		if firstErr == nil && otherErr == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("child failed to start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if resp := callRPC(35, "ping", nil); resp.Error != nil || string(resp.ID) != "35" {
+		t.Fatalf("ping during execution: %+v", resp)
+	}
+	sendRaw(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":34}}`)
+	stopped = readTool("34")
+	exit, hasExit := stopped.StructuredContent["exit_code"].(float64)
+	output, _ := stopped.StructuredContent["stdout"].(string)
+	if !hasExit || (runtime.GOOS != "windows" && (exit != 99 || !strings.Contains(output, "CAUGHT:"))) {
+		t.Fatalf("did not report the signal-handling child's actual exit: %+v", stopped)
+	}
+	if err := os.WriteFile(releaseOther, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	survivor := readTool("36")
+	if survivor.IsError || survivor.StructuredContent["exit_code"] != float64(0) {
+		t.Fatalf("cancelling call 34 also affected call 36: %+v", survivor)
+	}
+	events, _ := env.queryAudit("command.completed")
+	found := false
+	for _, event := range events {
+		if event.RequestID != nil && *event.RequestID == stopped.StructuredContent["request_id"] && event.ExitCode != nil && *event.ExitCode == int(exit) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("cancelled child missing its actual completion audit")
 	}
 }
