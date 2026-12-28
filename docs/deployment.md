@@ -1,6 +1,6 @@
 # Self-Hosted Deployment Quickstart
 
-This guide deploys the **Goatwarden Broker**, **Infisical OSS** (Secret Provider), and **Caddy** (automatic HTTPS) using Docker Compose with strict internal-network isolation.
+This guide deploys the **Goatwarden Broker**, **Infisical OSS** (Secret Provider), and **Caddy** (automatic HTTPS) using Docker Compose with strict internal-network isolation. The deployment target for this iteration is one Broker instance, with brief interruptions allowed during upgrades or recovery. A backup restore returns to the most recent successful backup. Later changes and their Audit Events may be lost. Set the backup frequency for your deployment. [Restart and backup restore acceptance criteria](adr/0013-single-instance-recovery.md)
 
 For a deployment without an external Secret Provider, use the [encrypted local provider guide](local-provider.md) and `docker-compose.local.yml`. That bundle starts only the Broker and stores authenticated ciphertext in a separate SQLite database.
 

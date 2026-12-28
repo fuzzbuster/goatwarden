@@ -6,31 +6,18 @@ The [Admin API reference](local-provider-api.md) lists request fields, response 
 
 ## Start the Broker
 
-Build the binary and create protected credential files.
+For a fresh installation, create the credentials on the deployment host. Keep the original local encryption key for later restarts and restores.
 
 ```sh
-CGO_ENABLED=0 go build -o goatwarden ./cmd/goatwarden
 umask 077
-mkdir -p data
 openssl rand -hex 32 > local-provider.key
 openssl rand -hex 32 > approver-token
 openssl rand -hex 32 > session-secret
-cp deploy/goatwarden.local.example.yaml goatwarden.local.yaml
 ```
 
-In the copied configuration, replace the two `env:` references with `file:./approver-token` and `file:./session-secret`. The local key is already referenced through `file:./local-provider.key`.
+### Run the Broker in a container
 
-```sh
-./goatwarden server --config goatwarden.local.yaml
-```
-
-Open `http://127.0.0.1:8080` and sign in as `admin` with the token from `approver-token`. The **Secrets** page manages local entries. The **Audit Events** page shows management and access events.
-
-Configure HTTPS and `web.cookie_secure: true` when exposing the Broker beyond localhost. Keep `local-provider.key` separate from the secret database and its backups. Recovering encrypted entries requires the original key. A different key does not unlock existing data.
-
-The example uses configured Namespaces `dev` and `prod`. Add other Namespaces under `provider.namespaces` and restart the Broker before using them.
-
-For a standalone container, use the separate Compose file. It starts only the Broker and has no Infisical, Redis, or PostgreSQL dependency.
+The standalone Compose file starts one Broker and mounts a persistent volume for the approval database and the separate encrypted secret database. The example configuration reads its encryption key from the environment.
 
 ```sh
 cp deploy/goatwarden.local.docker.example.yaml deploy/goatwarden.local.docker.yaml
@@ -40,7 +27,30 @@ export GOATWARDEN_SESSION_SECRET="$(cat session-secret)"
 docker compose -f docker-compose.local.yml up -d --build
 ```
 
-The default port binds to localhost. Place HTTPS ingress in front of the Broker before publishing it, and update its external URL and cookie configuration.
+Open `http://127.0.0.1:8080` on the deployment host and sign in as `admin` with the token from `approver-token`. The **Secrets** page manages local entries. The **Audit Events** page shows management and access events. The example defines the `dev` and `prod` Namespaces. Add other Namespaces under `provider.namespaces` and restart the Broker before using them.
+
+The container binds to localhost by default. For use from another machine, configure HTTPS ingress, the Broker's external URL and `web.cookie_secure: true`. Keep `local-provider.key` separate from the secret database and its backups. Recovering encrypted entries requires the original key.
+
+Use the matching CLI release on the machine where the coding agent runs. You can also build the CLI from this checkout.
+
+```sh
+CGO_ENABLED=0 go build -o goatwarden ./cmd/goatwarden
+```
+
+### Run a development Broker on the host
+
+Prepare a host configuration for local binary testing.
+
+```sh
+mkdir -p data
+cp deploy/goatwarden.local.example.yaml goatwarden.local.yaml
+```
+
+In the copied configuration, replace the two `env:` references with `file:./approver-token` and `file:./session-secret`. The local key is already referenced through `file:./local-provider.key`. Start the host binary with the same three credential files.
+
+```sh
+./goatwarden server --config goatwarden.local.yaml
+```
 
 ## Manage a single entry
 
@@ -103,7 +113,7 @@ Create an Agent with `goatwarden admin agents create`, then use the existing `go
 ./goatwarden run -s dev/APP_PASSWORD -r "Run application" -- ./application
 ```
 
-TOTP generates a code at redemption using the Broker clock. Keep that clock synchronized and use the code before its reported expiry. The shared parser accepts Base32 keys and RFC 6238 `otpauth://totp` URIs with SHA-1, SHA-256, or SHA-512, 6–8 digits, and a positive period. The local provider rejects a new or updated TOTP entry if the current period ends outside the RFC 3339 date range.
+The local provider uses the Broker clock to generate the current TOTP code at redemption. Keep that clock synchronized. Agents receive the code for immediate use. An Approver who explicitly reveals a local TOTP entry also receives its expiry in `valid_until`. The shared parser accepts Base32 keys and RFC 6238 `otpauth://totp` URIs with SHA-1, SHA-256, or SHA-512, 6–8 digits, and a positive period. The local provider rejects a new or updated TOTP entry if the current period ends outside the RFC 3339 date range.
 
 ## Inspect storage and audit
 

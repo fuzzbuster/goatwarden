@@ -5,7 +5,7 @@ Runs a zero-mock end-to-end test stack on local Docker / OrbStack:
 - **Secret Provider**: real `infisical/infisical:latest-postgres` + `postgres:16-alpine` + `redis:7-alpine`, bootstrapped headlessly via `POST /api/v1/admin/bootstrap` with a read-only (`viewer`) Universal Auth Machine Identity and 5 secrets across `dev:/`, `prod:/`, and `prod:/billing`.
 - **Broker**: built from the repository's production [`Dockerfile`](../Dockerfile) (`read_only: true`, `no-new-privileges`, non-root UID 10001) talking to `http://infisical:8080` over the Docker network.
 - **CLI & Notifier**: local static `goatwarden` CLI binary + local HTTP Webhook receiver verifying both Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`) and legacy `X-Goatwarden-Signature-256` signatures.
-- **Optional Real AI Agent**: drives an idle coding agent (such as Codex or `pi`) inside [Herdr](https://herdr.dev) and verifies both real secret execution (via child SHA-256 hashes) and zero secret leakage in the agent's terminal transcript.
+- **Real AI Agent option for the Infisical suite**: drives an idle coding agent (such as Codex or `pi`) inside [Herdr](https://herdr.dev) and checks that the child received the expected test secrets and that the tested secret variants stay out of the agent transcript. The primary product acceptance scenario uses a real coding agent and is specified [below](#容器内代理服务与真实智能体的首轮验收).
 
 ## Prerequisites
 
@@ -98,3 +98,16 @@ Run the HTMX flow against that retained test Broker. It checks login, navigation
 python3 e2e/local_provider_e2e.py --binary /tmp/goatwarden-local --keep
 python3 e2e/local_browser_e2e.py --connection /path/from/first/run/connection.json
 ```
+
+## 容器内代理服务与真实智能体的首轮验收
+
+首批组合已完成实跑。首要使用者是编程智能体，入口是命令行，代理服务以单实例运行在容器中。密钥值落盘必须加密。首套验收环境使用内置加密密钥库。审批库与密钥库是同一持久卷中的两个独立数据库，解锁密钥单独提供。[首批实测结果](../docs/verification/results.md#首批授权与执行回执验收) · [单容器配置](../docker-compose.local.yml) · [容器配置示例](../deploy/goatwarden.local.docker.example.yaml)
+
+1. 审批人录入一个合成测试密钥，为它配置需要人工审批的策略。验证本地密钥库保存加密条目，审批库、数据库日志、服务日志和默认元数据页面中均没有测试密钥明文。
+2. 给真实编程智能体的命令行执行环境配置专属执行方凭据。任务提示只给出要执行的操作和密钥引用。让智能体查看可申请的引用，再以默认输出模式通过命令行提交测试任务。记录申请编号，核对命令行正在等待，审批人能在网页待办中按同一编号看到命令、用途和引用。
+3. 审批人在网页批准，并签发至少可使用两次的租约。执行方本机的目标子进程使用注入的测试值完成校验。智能体从这次调用的标准输出解析回执，核对申请编号、审批结论、退出码和脱敏输出，确认放行依据为“人工批准”、凭证类型为“租约”。
+4. 智能体在租约有效期内再次提交相同用途、相同范围的命令，取得新的申请编号。第二份回执应显示“复用已有租约、租约”。分别按两次申请的编号核对审批决定、兑换审计与执行回报，两次均应能追溯到同一租约。[放行依据验收](../docs/adr/0009-centralized-authorization-decisions.md#成功申请的放行依据与凭证类型)
+5. 核对两次执行回报的退出码与耗时。检查回执、智能体对话和终端输出中没有测试密钥明文，记录受测服务和命令行版本、容器标识及不含密钥值的验收结果。
+6. 另起一条申请，显式选择流式模式。通过管道读取目标命令输出的测试标记，检查脱敏和退出码符合约定。[命令行回执与流式模式](../docs/adr/0002-env-injection-with-output-scrubbing.md#命令行默认返回结构化回执)
+
+现有真实智能体脚本连接外部密钥服务（Infisical），本地密钥存储脚本在宿主机启动代理服务。两者提供可复用的步骤，首轮组合的通过依据须来自上述场景的一次完整运行。[真实智能体与命令行](verify_herdr_agent.py) · [本地加密存储检查](local_provider_e2e.py)

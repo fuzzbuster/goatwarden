@@ -54,3 +54,19 @@ The repository has 70 reachable commits, including merges. Generated properties 
 | `0abc355`, `5884aa2`, `71c20bf`, `ac66502`, `2d4ab36` | Real browser checks cover the mobile viewport matrix, scoped generated fixture names, state-based HTMX waits, and TOTP copy. |
 
 Process termination and shutdown timing, CLI Lease display wording, deployment, transport callbacks, and test-runner cleanup still rely on specific test cases or live suites. Complete historical property conversion and a whole-program proof remain open.
+
+## 首批授权与执行回执验收
+
+2026 年 12 月 28 日，在主分支基线（`07130da`）上验证了当时的工作区代码。单实例容器从项目的生产构建文件生成，本地加密密钥库存放合成测试条目。本次编程智能体使用同源命令行程序提交任务，并在独立浏览器会话中实际登录审批页、签发租约。待审批时网页与命令行显示同一申请编号。
+
+| 场景 | 申请编号 | 实际结果 |
+| --- | --- | --- |
+| 网页人工签发租约 | `abce6e75-ef38-43ca-b1c0-67f5bd520ea6` | 放行依据为人工批准，凭证类型为租约，子进程退出码为 0。 |
+| 同一命令再次运行 | `7f53a926-070d-461a-86a1-a0f6ca9a1c00` | 放行依据为复用已有租约，两次指向同一份凭证（`58dff9d8-5bd6-4843-997d-d26ed39ed571`）。 |
+| 策略直接拒绝 | `1c46d003-a632-4e4a-8510-04ea6c2520b7` | 命令行退出码为 77，拒绝回执含申请编号。执行方能查到拒绝记录，审计按编号对应，待办为空。 |
+
+两次成功回执、各自的兑换事件和完成事件逐条一致。第三次显式流式调用也通过，租约总计扣减三次。检查两份数据库、服务日志和命令回执，均未发现合成密钥明文。容器重启后，前两次申请的放行依据和已兑换状态仍可查询。
+
+在同一智能体工具会话中同时运行两个测试子进程。主动取消第一项后，该进程处理了停止请求并以 37 退出。第二项独立完成并以 0 退出。两条完成审计均与实际退出码相符。另一个等待审批的调用在取消后收到迟到的批准，其目标命令没有启动，会话随后仍能响应查询。
+
+验证通过了全仓测试和竞态测试（各 30 个包、671 项）、静态检查和静态构建。容器镜像标识为 `sha256:79682c87f77a1c87edf7ef512fc75451500a09e50341ac934d0ae091a4ab82fc`。本轮实测使用内置加密密钥库。

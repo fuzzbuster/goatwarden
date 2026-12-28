@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Goatwarden** is a self-hosted, approval-gated secret **Broker** and execution CLI (`goatwarden`) for AI coding/automation **Agents** and developers. It provides temporary, audited access to secrets without requiring plaintext `.env` files or giving Agents long-lived Secret Provider credentials.
+**Goatwarden** is a self-hosted, approval-gated secret **Broker** and execution CLI (`goatwarden`). Its primary workflow is a coding **Agent** invoking the CLI against a containerized Broker to run a command with approved secrets. Persisted secret values must be encrypted. Developers and automation scripts can use the same workflow without plaintext `.env` files or long-lived Secret Provider credentials. [Deploy with the encrypted local provider](docs/local-provider.md#start-the-broker)
 
 ## Key Features
 
@@ -11,7 +11,7 @@ English | [简体中文](README.zh-CN.md)
 - **Deny-First YAML Policy Engine & Static Risk Scorer**: Top-to-bottom first-match **Policy Rules** with default-deny fallback, matching Agent identity/tags, Secret Reference globs (`prod/*`, `prod/**`), execution mode (`cli` vs `api`), optional `command_regex`, `allow_lease` / `max_lease_ttl`, and `max_risk` thresholds backed by a deterministic static `argv` risk analyzer (`low` / `medium` / `high`).
 - **Reusable Lease Grants**: Approvers can issue scoped, time-bounded, use-limited **Lease Grants** (command-scoped by default, immediately revocable via Web UI, REST API, or CLI, automatically disabled for `high`-risk commands) so trusted workflows avoid repetitive approval prompts while recording per-use Audit Events.
 - **Interactive Two-Way IM Approvals & Standard Webhooks**: Supports **Standard Webhooks** (bidirectional signed delivery + `/v1/callbacks/webhook` with challenge verification & replay dedup), **Telegram Bot** (`polling` or `webhook` with inline approve/lease/deny buttons), and **Feishu Open Platform App** (official `larksuite/oapi-sdk-go/v3` WebSocket long connection or HTTP callback with interactive cards & cross-channel state sync), alongside one-way Notifiers.
-- **Built-in HTMX + SSE Web UI**: Embedded via `embed.FS` (zero CDN dependencies, zero Node build step) with Approver token sign-in (`HttpOnly; SameSite=Lax; Secure` signed cookies), IP login rate limiting, CSRF protection, risk badges/signals, live SSE + polling `/approvals`, `/leases` management, and `/audit` viewer.
+- **Built-in HTMX + SSE Web UI**: The Web approval queue is the complete list of pending requests for an Approver. Chat cards provide reminders and quick decisions. The UI is embedded via `embed.FS` (zero CDN dependencies, zero Node build step) with Approver token sign-in (`HttpOnly; SameSite=Lax; Secure` signed cookies), IP login rate limiting, CSRF protection, risk badges/signals, live SSE + polling `/approvals`, `/leases` management, and `/audit` viewer.
 - **Real-Time CLI, Approver CLI & Agent-Native MCP Server**: `goatwarden run` streams approval decisions via SSE (`/v1/requests/{id}/events`) with automatic `?wait=20s` fallback, injects secrets into child process memory, and scrubs raw/URL/Base64 variants from `stdout`/`stderr`. Approvers get `goatwarden approve` and `goatwarden admin leases`; AI coding agents get `goatwarden mcp` (stdio MCP server).
 - **Tamper-Evident Audit Chain & Hardening**: Every lifecycle event is linked into a sequential SHA-256 hash chain verifiable via `GET /v1/audit/verify`, paired with `BEGIN IMMEDIATE` serialized SQLite writes, versioned migrations, per-Agent request rate limits & pending quotas, idempotent `/complete` callbacks, and `env:`/`file:` config secret indirection.
 - **Single Static Binary & Isolated Deployment**: Pure Go (`CGO_ENABLED=0`, Go 1.27+, `modernc.org/sqlite` + `ent`) with a reference multi-stage `Dockerfile`, internal-network `docker-compose.yml`, and dual-domain `Caddyfile`.
@@ -40,9 +40,9 @@ flowchart LR
 
 ## Quick Start
 
-### Option 1: Docker Compose + Caddy (Recommended for Self-Hosting)
+### Option 1: Container deployment
 
-See [docs/deployment.md](docs/deployment.md) for the complete self-hosted deployment guide.
+For the built-in encrypted Secret Provider, prepare the encryption key and start the single Broker container. The example below uses Infisical and Caddy. [Single-container deployment](docs/local-provider.md#start-the-broker) · [External provider deployment](docs/deployment.md)
 
 ```sh
 # 1. Configure domains and Infisical/PostgreSQL bootstrap secrets
@@ -60,7 +60,7 @@ docker compose up -d --build goatwarden
 curl -fsS https://<GOATWARDEN_DOMAIN>/healthz
 ```
 
-### Option 2: Build & Run Locally (Standalone Binary)
+### Option 2: Build and run locally for development
 
 Requires Go 1.27+.
 
@@ -140,7 +140,7 @@ export GOATWARDEN_TOKEN="<AGENT_API_KEY>"
 
 ### 3. Run Commands with Ephemeral Secrets (`goatwarden run`)
 
-`goatwarden run` supports three environment mapping layers and always requires `--` before the target command:
+`goatwarden run` writes a JSON receipt to stdout by default and preserves the child's exit code. The receipt reports `approval_source` (`human`, `policy`, or `lease_reuse`) separately from `grant_mode`. Each scrubbed output stream is captured up to 64 KiB, with `stdout_truncated` and `stderr_truncated` flags. Use `--stream` for full, live scrubbed output to a terminal or pipeline. All three environment mappings below use `--` before the target command. [CLI receipt contract](docs/adr/0002-env-injection-with-output-scrubbing.md#命令行默认返回结构化回执)
 
 ```sh
 # 1. Same-name mapping (prod/STRIPE_API_KEY -> STRIPE_API_KEY)
@@ -245,6 +245,10 @@ See [deploy/goatwarden.example.yaml](deploy/goatwarden.example.yaml) for a full,
 | Web UI (HTMX + SSE) | `GET /leases`, `POST /leases/{id}/revoke` | Active Lease Grants viewer and revocation |
 | Web UI (HTMX + SSE) | `GET /audit` | Filterable, paginated Audit Event viewer |
 | Health | `GET /healthz` | Liveness probe (`{"status":"ok"}`) |
+
+## Version compatibility
+
+Keep the Broker, CLI, and MCP tools on the latest release together. When an endpoint or response field changes, integration owners update their scripts using the change notes. Compatibility with older clients is not guaranteed.
 
 ## Development & Testing
 

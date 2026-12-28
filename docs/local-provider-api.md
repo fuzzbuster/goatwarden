@@ -49,7 +49,7 @@ Ordinary secret reveal contains `operation_id`, `secret_ref`, `kind`, `version`,
 }
 ```
 
-Omitted `expected_version` allows incremental upsert. Providing it enables a conditional update. Duplicate references are rejected. A batch applies atomically, updates changed entries, skips identical entries, and preserves omitted entries. `dry_run` records a preview without changing secrets.
+Omitted `expected_version` allows incremental upsert. Providing it enables a conditional update. Duplicate references are rejected. A batch applies atomically, updates changed entries, skips identical entries, and preserves omitted entries. `dry_run` records a preview without changing secrets. An accepted design, pending implementation, binds an explicit confirmation to the previewed batch and rejects the whole batch if a target entry changes. [Preview confirmation decision](adr/0007-encrypted-local-secret-provider.md#导入预览的确认范围)
 
 Batch results contain `operation_id`, `dry_run`, `entries`, `created`, `updated`, and `unchanged`. Per-entry results use the mutation result fields. Failed batches remain visible in the audit log with a shared operation ID and per-entry failure results.
 
