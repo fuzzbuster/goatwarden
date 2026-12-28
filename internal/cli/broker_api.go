@@ -441,7 +441,7 @@ func (a *brokerAPI) CompleteAccessRequest(ctx context.Context, requestID string,
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			backoff := 200*time.Millisecond << (attempt - 1)
+			backoff := 200 * time.Millisecond << (attempt - 1)
 			select {
 			case <-ctx.Done():
 				return lastErr

@@ -228,12 +228,12 @@ const requestExtraColumns = `id, completed_at, matched_grant_id, risk_level, ris
 	redeemed_at, report_wait_ns, report_exit_code, report_duration_ms`
 
 type requestExtras struct {
-	id string
-	completed, redeemed sql.NullTime
+	id                     string
+	completed, redeemed    sql.NullTime
 	matched, risk, reasons sql.NullString
-	source store.ApprovalSource
-	wait time.Duration
-	exit, duration sql.NullInt64
+	source                 store.ApprovalSource
+	wait                   time.Duration
+	exit, duration         sql.NullInt64
 }
 
 func scanRequestExtras(row interface{ Scan(...any) error }) (requestExtras, error) {
@@ -245,7 +245,7 @@ func scanRequestExtras(row interface{ Scan(...any) error }) (requestExtras, erro
 
 func (r *repo) populateRequestExtras(ctx context.Context, ar *store.AccessRequest) error {
 	x, err := scanRequestExtras(r.sqlExec.QueryRowContext(ctx,
-		"SELECT " + requestExtraColumns + " FROM access_requests WHERE id = ?", ar.ID))
+		"SELECT "+requestExtraColumns+" FROM access_requests WHERE id = ?", ar.ID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil

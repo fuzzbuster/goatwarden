@@ -242,7 +242,7 @@ func New(opts Options) (*Service, error) {
 		requestMaxTTL:       opts.RequestMaxTTL,
 		grantTTL:            opts.GrantTTL,
 		commandReportWait:   opts.CommandReportTimeout,
-		leaseDefaultTTL:      opts.LeaseDefaultTTL,
+		leaseDefaultTTL:     opts.LeaseDefaultTTL,
 		leaseMaxTTL:         opts.LeaseMaxTTL,
 		leaseDefaultMaxUses: opts.LeaseDefaultMaxUses,
 		maxPollWait:         opts.MaxPollWait,
